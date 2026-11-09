@@ -126,3 +126,30 @@ scripts/test_*.py
 logs/phoenix/export/
 logs/phoenix/export_txt/
 logs/llm_calls/
+
+# Runtime logs of any extension (may contain document text / LLM prompts)
+logs/
+*.log.*
+*.jsonl
+*_log.txt
+*-log.txt
+*.log.txt
+log_*.txt
+
+# Test / tooling run output (never commit)
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.mypy_cache/
+.hypothesis/
+junit*.xml
+pytest-report*
+test_results/
+test-results/
+test_output/
+*_test_report.md
+*_test_results.json
+*.tmp
