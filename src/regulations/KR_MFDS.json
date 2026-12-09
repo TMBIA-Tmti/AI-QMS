@@ -57,48 +57,51 @@
     },
     "4.2.3": {
       "iso_clause": "4.2.3",
-      "status": "full",
-      "regulation_ref": "Article 7 (§4.2.3)",
-      "rationale_en": "The text states: \"Document control procedures shall include approval, review, update, identification of changes, availability at point of use, and prevention of unintended use of obsolete documents.\"",
-      "rationale_zh": "文本指出：“文件控制程序应包括批准、审查、更新、变更识别、在使用的可用性和防止意外使用过时文档。”",
-      "method": "llm_analysis",
-      "confidence": 0.95,
-      "notes": "",
-      "original_text": "Document control procedures shall include approval, review, update, identification of changes, availability at point of use, and prevention of unintended use of obsolete documents.",
-      "original_lang": "en",
-      "english_translation": null,
-      "semantic_note": null,
-      "within_clause_deltas": []
-    },
-    "4.2.4": {
-      "iso_clause": "4.2.4",
-      "status": "na",
-      "regulation_ref": "na",
-      "rationale_en": "No direct mention of record control.",
-      "rationale_zh": "未提及记录控制。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": null,
-      "original_lang": null,
-      "english_translation": null,
-      "semantic_note": null,
-      "within_clause_deltas": []
-    },
-    "4.2.5": {
-      "iso_clause": "4.2.5",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No direct mention of medical device files.",
       "rationale_zh": "未提及医疗器械档案。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 4.2.5 (Medical Device File); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 4.2.5（醫療器材檔案） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": null,
       "original_lang": null,
       "english_translation": null,
       "semantic_note": null,
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "4.2.5"
+    },
+    "4.2.4": {
+      "iso_clause": "4.2.4",
+      "status": "full",
+      "regulation_ref": "Article 7 (§4.2.3)",
+      "rationale_en": "The text states: \"Document control procedures shall include approval, review, update, identification of changes, availability at point of use, and prevention of unintended use of obsolete documents.\"",
+      "rationale_zh": "文本指出：“文件控制程序应包括批准、审查、更新、变更识别、在使用的可用性和防止意外使用过时文档。”",
+      "method": "llm_analysis",
+      "confidence": 0.95,
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 4.2.3 (Document Control); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 4.2.3（文件管制） 分析，上方說明引用的條款編號可能為舊編號。",
+      "original_text": "Document control procedures shall include approval, review, update, identification of changes, availability at point of use, and prevention of unintended use of obsolete documents.",
+      "original_lang": "en",
+      "english_translation": null,
+      "semantic_note": null,
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "4.2.3"
+    },
+    "4.2.5": {
+      "iso_clause": "4.2.5",
+      "status": "na",
+      "regulation_ref": "na",
+      "rationale_en": "No direct mention of record control.",
+      "rationale_zh": "未提及记录控制。",
+      "method": "llm_analysis",
+      "confidence": 0.25,
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 4.2.4 (Record Control); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 4.2.4（紀錄管制） 分析，上方說明引用的條款編號可能為舊編號。",
+      "original_text": null,
+      "original_lang": null,
+      "english_translation": null,
+      "semantic_note": null,
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "4.2.4"
     },
     "5.1": {
       "iso_clause": "5.1",
@@ -402,153 +405,184 @@
     },
     "7.3.1": {
       "iso_clause": "7.3.1",
+      "status": "not_analyzed",
+      "regulation_ref": "",
+      "rationale_en": "Not analysed: ISO 13485:2016 clause 7.3.1 (Design and development — General) had no entry in the legacy checklist and was added by the 2026-12 renumbering. Re-run the regulation analysis to map it.",
+      "rationale_zh": "未分析：ISO 13485:2016 條款 7.3.1（設計與開發 — 一般）在舊版檢核表中沒有對應項目，係 2026-12 條款重新編號時新增；請重新執行法規分析以取得對應。",
+      "method": "llm_analysis",
+      "confidence": 0.0,
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Added by the renumbering (ISO13485:2016-r2026.12); needs re-analysis. / [2026-12 ISO 13485:2016 條款重新編號] 重新編號時新增，需重新分析。",
+      "original_text": "",
+      "original_lang": "",
+      "english_translation": "",
+      "semantic_note": "",
+      "within_clause_deltas": [],
+      "added_by_renumbering": true
+    },
+    "7.3.2": {
+      "iso_clause": "7.3.2",
       "status": "partial",
       "regulation_ref": "Article 27–30 (§7.3)",
       "rationale_en": "The text mentions 'Design and development planning' as part of the broader requirements, indicating a plan is needed but doesn’t detail specific elements required in the plan as per ISO.",
       "rationale_zh": "文本将“设计与开发规划”作为更广泛要求的一部分提及，表明需要制定计划，但没有详细说明ISO要求的具体要素。",
       "method": "llm_analysis",
       "confidence": 0.6,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.1 (Design and Development Planning); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.1（設計與開發規劃） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "Article 27–30 (§7.3): Design and development planning, inputs, outputs, review, verification, validation, transfer, changes, and design history file (DHF) requirements.",
       "original_lang": "en",
       "english_translation": "Article 27–30 (§7.3): Design and development planning, inputs, outputs, review, verification, validation, transfer, changes, and design history file (DHF) requirements.",
       "semantic_note": "Part of a broader description of design and development activities.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.1"
     },
-    "7.3.2": {
-      "iso_clause": "7.3.2",
+    "7.3.3": {
+      "iso_clause": "7.3.3",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No specific mention of design and development inputs.",
       "rationale_zh": "没有提及设计与开发输入。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.2 (Design and Development Inputs); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.2（設計與開發輸入） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "na",
       "original_lang": "en",
       "english_translation": "na",
       "semantic_note": "n/a",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.2"
     },
-    "7.3.3": {
-      "iso_clause": "7.3.3",
+    "7.3.4": {
+      "iso_clause": "7.3.4",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No specific mention of design and development outputs.",
       "rationale_zh": "没有提及设计与开发输出。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.3 (Design and Development Outputs); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.3（設計與開發輸出） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "na",
       "original_lang": "en",
       "english_translation": "na",
       "semantic_note": "n/a",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.3"
     },
-    "7.3.4": {
-      "iso_clause": "7.3.4",
+    "7.3.5": {
+      "iso_clause": "7.3.5",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No specific mention of design and development review.",
       "rationale_zh": "没有提及设计与开发审查。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.4 (Design and Development Review); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.4（設計與開發審查） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "na",
       "original_lang": "en",
       "english_translation": "na",
       "semantic_note": "n/a",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.4"
     },
-    "7.3.5": {
-      "iso_clause": "7.3.5",
+    "7.3.6": {
+      "iso_clause": "7.3.6",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No specific mention of design and development verification.",
       "rationale_zh": "没有提及设计与开发验证。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.5 (Design and Development Verification); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.5（設計與開發驗證） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "na",
       "original_lang": "en",
       "english_translation": "na",
       "semantic_note": "n/a",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.5"
     },
-    "7.3.6": {
-      "iso_clause": "7.3.6",
+    "7.3.7": {
+      "iso_clause": "7.3.7",
       "status": "na",
       "regulation_ref": "na",
       "rationale_en": "No specific mention of design and development validation.",
       "rationale_zh": "没有提及设计与开发确认。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.6 (Design and Development Validation); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.6（設計與開發確認） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "na",
       "original_lang": "en",
       "english_translation": "na",
       "semantic_note": "n/a",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.6"
     },
-    "7.3.7": {
-      "iso_clause": "7.3.7",
+    "7.3.8": {
+      "iso_clause": "7.3.8",
       "status": "partial",
       "regulation_ref": "Article 27–30 (§7.3)",
       "rationale_en": "The text mentions 'Design and development transfer' as part of the broader design and development process, but lacks specific requirements for a formal transfer process.",
       "rationale_zh": "文本提及“设计与开发转移”是更广泛的设计和开发过程的一部分，但缺乏有关正式转移流程的具体要求。",
       "method": "llm_analysis",
       "confidence": 0.65,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.7 (Design and Development Transfer); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.7（設計與開發轉移） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "Article 27–30 (§7.3): Design and development planning, inputs, outputs, review, verification, validation, transfer, changes, and design history file (DHF) requirements.",
       "original_lang": "en",
       "english_translation": null,
       "semantic_note": "Refers to the transition of design and development activities from one stage to another or between departments.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.7"
     },
-    "7.3.8": {
-      "iso_clause": "7.3.8",
+    "7.3.9": {
+      "iso_clause": "7.3.9",
       "status": "partial",
       "regulation_ref": "Article 27–30 (§7.3)",
       "rationale_en": "The text mentions 'changes' as part of the design and development process, but does not detail specific change control procedures.",
       "rationale_zh": "文本提及“变更”是设计和开发过程的一部分，但没有详细说明具体的变更控制程序。",
       "method": "llm_analysis",
       "confidence": 0.65,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.3.8 (Design and Development Changes Control); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.3.8（設計與開發變更管制） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "Article 27–30 (§7.3): Design and development planning, inputs, outputs, review, verification, validation, transfer, changes, and design history file (DHF) requirements.",
       "original_lang": "en",
       "english_translation": null,
       "semantic_note": "Refers to the process of managing modifications to a product's design or specifications.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.3.8"
     },
-    "7.3.9": {
-      "iso_clause": "7.3.9",
+    "7.3.10": {
+      "iso_clause": "7.3.10",
       "status": "full",
       "regulation_ref": "Article 27–30 (§7.3)",
-      "rationale_en": "The text explicitly states that 'The DHF shall be maintained for each device type.' This directly addresses the requirement for a Design History File.",
-      "rationale_zh": "文本明确指出“每个设备类型都应维护设计历史文件 (DHF)。”这直接解决了对设计历史文件的要求。",
+      "rationale_en": "The text explicitly states that 'The DHF shall be maintained for each device type.' This directly addresses the requirement for a Design History File.\n\n[Merged from legacy clause 7.3.10 (Design and Development Documentation), status na] No specific mention of design and development documents beyond the DHF.",
+      "rationale_zh": "文本明确指出“每个设备类型都应维护设计历史文件 (DHF)。”这直接解决了对设计历史文件的要求。\n\n[合併自舊版條款 7.3.10（設計與開發文件），狀態 na] 除了DHF之外，没有提及任何设计和开发文档。",
       "method": "llm_analysis",
       "confidence": 0.95,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Merged from legacy checklist clauses 7.3.9 (Design History File) [full] + 7.3.10 (Design and Development Documentation) [na]; status and main text from 7.3.9. Clause numbers cited in the text may use the legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 由舊版檢核表條款 7.3.9（設計與開發檔案） [full] + 7.3.10（設計與開發文件） [na] 合併；狀態與主要說明取自 7.3.9，說明中引用的條款編號可能為舊編號。",
       "original_text": "Article 27–30 (§7.3): …and design history file (DHF) requirements. The DHF shall be maintained for each device type.",
       "original_lang": "en",
       "english_translation": null,
       "semantic_note": "A compilation of records describing the entire design and development process.",
-      "within_clause_deltas": []
-    },
-    "7.3.10": {
-      "iso_clause": "7.3.10",
-      "status": "na",
-      "regulation_ref": null,
-      "rationale_en": "No specific mention of design and development documents beyond the DHF.",
-      "rationale_zh": "除了DHF之外，没有提及任何设计和开发文档。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": null,
-      "original_lang": null,
-      "english_translation": null,
-      "semantic_note": null,
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": [
+        "7.3.9",
+        "7.3.10"
+      ],
+      "merged_from": [
+        {
+          "legacy_iso_clause": "7.3.9",
+          "status": "full",
+          "confidence": 0.95,
+          "regulation_ref": "Article 27–30 (§7.3)",
+          "method": "llm_analysis",
+          "text_source": true
+        },
+        {
+          "legacy_iso_clause": "7.3.10",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": null,
+          "method": "llm_analysis",
+          "text_source": false
+        }
+      ]
     },
     "7.4.1": {
       "iso_clause": "7.4.1",
@@ -704,61 +738,70 @@
       "iso_clause": "7.5.8",
       "status": "partial",
       "regulation_ref": "Articles 32–36 (§7.5.1–7.5.11)",
-      "rationale_en": "The text mentions 'identification' as a production and service provision control, indicating some alignment with ISO 13485:2016 clause 7.5.8.",
-      "rationale_zh": "文本提及“識別”是生產和服務提供控制的一部分，表明與ISO 13485:2016 第 7.5.8 条款存在一定程度的一致性。",
+      "rationale_en": "The text mentions 'identification' as a production and service provision control, indicating some alignment with ISO 13485:2016 clause 7.5.8.\n\n[Merged from legacy clause 7.5.9.2 (Traceability — UDI), status na] The provided text does not mention UDI (Unique Device Identification) or its traceability.",
+      "rationale_zh": "文本提及“識別”是生產和服務提供控制的一部分，表明與ISO 13485:2016 第 7.5.8 条款存在一定程度的一致性。\n\n[合併自舊版條款 7.5.9.2（追溯性 — UDI），狀態 na] 提供的文本未提及UDI（唯一设备标识）及其追溯性。",
       "method": "llm_analysis",
       "confidence": 0.6,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Merged from legacy checklist clauses 7.5.8 (Identification) [partial] + 7.5.9.2 (Traceability — UDI) [na]; status and main text from 7.5.8. Clause numbers cited in the text may use the legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 由舊版檢核表條款 7.5.8（識別） [partial] + 7.5.9.2（追溯性 — UDI） [na] 合併；狀態與主要說明取自 7.5.8，說明中引用的條款編號可能為舊編號。",
       "original_text": "Articles 32–36 (§7.5.1–7.5.11): Production and service provision controls, cleanliness, identification and traceability (lot number mandatory), customer property, preservation, process validation, and sterile device requirements.",
       "original_lang": "en",
       "english_translation": null,
-      "semantic_note": "Addresses the control of identification.",
-      "within_clause_deltas": []
+      "semantic_note": "Addresses the control of identification.\n\n[Merged from legacy clause 7.5.9.2 (Traceability — UDI), status na] Relates to UDI requirements for traceability.",
+      "within_clause_deltas": [],
+      "legacy_iso_clause": [
+        "7.5.8",
+        "7.5.9.2"
+      ],
+      "merged_from": [
+        {
+          "legacy_iso_clause": "7.5.8",
+          "status": "partial",
+          "confidence": 0.6,
+          "regulation_ref": "Articles 32–36 (§7.5.1–7.5.11)",
+          "method": "llm_analysis",
+          "text_source": true
+        },
+        {
+          "legacy_iso_clause": "7.5.9.2",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": "N/A",
+          "method": "llm_analysis",
+          "text_source": false
+        }
+      ]
     },
-    "7.5.9": {
-      "iso_clause": "7.5.9",
+    "7.5.9.1": {
+      "iso_clause": "7.5.9.1",
       "status": "partial",
       "regulation_ref": "Articles 32–36 (§7.5.1–7.5.11)",
       "rationale_en": "The text explicitly mentions 'traceability (lot number mandatory)', indicating a requirement for traceability, aligning with ISO 13485:2016 clause 7.5.9.",
       "rationale_zh": "文本明確提到了“追溯性（必須使用批號）”，表明需要進行追蹤，與ISO 13485:2016 第 7.5.9 条款一致。",
       "method": "llm_analysis",
       "confidence": 0.8,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.5.9 (Traceability — General); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.5.9（追溯性 — 一般） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "Articles 32–36 (§7.5.1–7.5.11): Production and service provision controls, cleanliness, identification and traceability (lot number mandatory), customer property, preservation, process validation, and sterile device requirements.",
       "original_lang": "en",
       "english_translation": null,
       "semantic_note": "Addresses the control of traceability.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.5.9"
     },
-    "7.5.9.1": {
-      "iso_clause": "7.5.9.1",
+    "7.5.9.2": {
+      "iso_clause": "7.5.9.2",
       "status": "full",
       "regulation_ref": "Articles 32–36 (§7.5.1–7.5.11)",
       "rationale_en": "The text states \"Implantable device traceability records shall be maintained for the lifetime of the device.\"",
       "rationale_zh": "文本指出“植入式医疗器材的追溯记录应保存设备整个寿命期间。”",
       "method": "llm_analysis",
       "confidence": 0.9,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 7.5.9.1 (Traceability — Implantable Medical Devices); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 7.5.9.1（追溯性 — 植入式醫療器材） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "Implantable device traceability records shall be maintained for the lifetime of the device.",
       "original_lang": "en",
       "english_translation": "Implantable device traceability records shall be maintained for the lifetime of the device.",
       "semantic_note": "Addresses traceability requirements specifically for implantable devices.",
-      "within_clause_deltas": []
-    },
-    "7.5.9.2": {
-      "iso_clause": "7.5.9.2",
-      "status": "na",
-      "regulation_ref": "N/A",
-      "rationale_en": "The provided text does not mention UDI (Unique Device Identification) or its traceability.",
-      "rationale_zh": "提供的文本未提及UDI（唯一设备标识）及其追溯性。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": "",
-      "original_lang": "en",
-      "english_translation": "",
-      "semantic_note": "Relates to UDI requirements for traceability.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "7.5.9.1"
     },
     "7.5.10": {
       "iso_clause": "7.5.10",
@@ -869,46 +912,47 @@
       "iso_clause": "8.2.4",
       "status": "full",
       "regulation_ref": "Article 42 (§8.2.4)",
-      "rationale_en": "The text states that 'Internal audits shall be conducted at planned intervals to determine whether the QMS conforms to planned arrangements and requirements of this standard.' This directly addresses the requirement for internal audits.",
-      "rationale_zh": "文本指出“应按照计划的时间间隔进行内部审核，以确定质量管理体系是否符合本标准既定的安排和要求。”这直接解决了内部审核的要求。",
+      "rationale_en": "The text states that 'Internal audits shall be conducted at planned intervals to determine whether the QMS conforms to planned arrangements and requirements of this standard.' This directly addresses the requirement for internal audits.\n\n[Merged from legacy clause 8.2.4.1 (Internal Audit — Audit Criteria), status na] No specific details on audit criteria are provided.\n\n[Merged from legacy clause 8.2.4.2 (Internal Audit — Corrective Actions), status na] No specific details on corrective actions resulting from audits are provided.",
+      "rationale_zh": "文本指出“应按照计划的时间间隔进行内部审核，以确定质量管理体系是否符合本标准既定的安排和要求。”这直接解决了内部审核的要求。\n\n[合併自舊版條款 8.2.4.1（內部稽核 — 稽核準則），狀態 na] 未提供有关审核标准的具体细节。\n\n[合併自舊版條款 8.2.4.2（內部稽核 — 矯正措施），狀態 na] 未提供有关审核结果的纠正措施的具体细节。",
       "method": "llm_analysis",
       "confidence": 0.9,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Merged from legacy checklist clauses 8.2.4 (Internal Audit) [full] + 8.2.4.1 (Internal Audit — Audit Criteria) [na] + 8.2.4.2 (Internal Audit — Corrective Actions) [na]; status and main text from 8.2.4. Clause numbers cited in the text may use the legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 由舊版檢核表條款 8.2.4（內部稽核） [full] + 8.2.4.1（內部稽核 — 稽核準則） [na] + 8.2.4.2（內部稽核 — 矯正措施） [na] 合併；狀態與主要說明取自 8.2.4，說明中引用的條款編號可能為舊編號。",
       "original_text": "Article 42 (§8.2.4): Internal audits shall be conducted at planned intervals to determine whether the QMS conforms to planned arrangements and requirements of this standard.",
       "original_lang": "en",
       "english_translation": "Article 42 (§8.2.4): Internal audits shall be conducted at planned intervals to determine whether the QMS conforms to planned arrangements and requirements of this standard.",
-      "semantic_note": "Addresses internal audit frequency and scope.",
-      "within_clause_deltas": []
-    },
-    "8.2.4.1": {
-      "iso_clause": "8.2.4.1",
-      "status": "na",
-      "regulation_ref": "N/A",
-      "rationale_en": "No specific details on audit criteria are provided.",
-      "rationale_zh": "未提供有关审核标准的具体细节。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": "N/A",
-      "original_lang": "en",
-      "english_translation": "N/A",
-      "semantic_note": "Audit criteria not specified.",
-      "within_clause_deltas": []
-    },
-    "8.2.4.2": {
-      "iso_clause": "8.2.4.2",
-      "status": "na",
-      "regulation_ref": "N/A",
-      "rationale_en": "No specific details on corrective actions resulting from audits are provided.",
-      "rationale_zh": "未提供有关审核结果的纠正措施的具体细节。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": "N/A",
-      "original_lang": "en",
-      "english_translation": "N/A",
-      "semantic_note": "Corrective action process not detailed.",
-      "within_clause_deltas": []
+      "semantic_note": "Addresses internal audit frequency and scope.\n\n[Merged from legacy clause 8.2.4.1 (Internal Audit — Audit Criteria), status na] Audit criteria not specified.\n\n[Merged from legacy clause 8.2.4.2 (Internal Audit — Corrective Actions), status na] Corrective action process not detailed.",
+      "within_clause_deltas": [],
+      "legacy_iso_clause": [
+        "8.2.4",
+        "8.2.4.1",
+        "8.2.4.2"
+      ],
+      "merged_from": [
+        {
+          "legacy_iso_clause": "8.2.4",
+          "status": "full",
+          "confidence": 0.9,
+          "regulation_ref": "Article 42 (§8.2.4)",
+          "method": "llm_analysis",
+          "text_source": true
+        },
+        {
+          "legacy_iso_clause": "8.2.4.1",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": "N/A",
+          "method": "llm_analysis",
+          "text_source": false
+        },
+        {
+          "legacy_iso_clause": "8.2.4.2",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": "N/A",
+          "method": "llm_analysis",
+          "text_source": false
+        }
+      ]
     },
     "8.2.5": {
       "iso_clause": "8.2.5",
@@ -940,65 +984,74 @@
       "semantic_note": "Covers both process and product monitoring.",
       "within_clause_deltas": []
     },
-    "8.3": {
-      "iso_clause": "8.3",
+    "8.3.1": {
+      "iso_clause": "8.3.1",
       "status": "na",
       "regulation_ref": "N/A",
       "rationale_en": "No specific details on nonconforming product control are provided.",
       "rationale_zh": "未提供有关不合格品控制的具体细节。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 8.3 (Control of Nonconforming Products — General); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 8.3（不合格品管制 — 一般） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "N/A",
       "original_lang": "en",
       "english_translation": "N/A",
       "semantic_note": "Nonconforming product control not detailed.",
-      "within_clause_deltas": []
-    },
-    "8.3.1": {
-      "iso_clause": "8.3.1",
-      "status": "na",
-      "regulation_ref": "N/A",
-      "rationale_en": "No specific details on nonconforming product control before delivery are provided.",
-      "rationale_zh": "未提供有关交货前不合格品控制的具体细节。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": "N/A",
-      "original_lang": "en",
-      "english_translation": "N/A",
-      "semantic_note": "Nonconforming product control before delivery not detailed.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "8.3"
     },
     "8.3.2": {
       "iso_clause": "8.3.2",
+      "status": "na",
+      "regulation_ref": "N/A",
+      "rationale_en": "No specific details on nonconforming product control before delivery are provided.\n\n[Merged from legacy clause 8.3.3 (Control of Nonconforming Products — Concession), status na] No specific mention of concession for nonconforming products.",
+      "rationale_zh": "未提供有关交货前不合格品控制的具体细节。\n\n[合併自舊版條款 8.3.3（不合格品管制 — 讓步），狀態 na] 未提及不合格品讓步。",
+      "method": "llm_analysis",
+      "confidence": 0.25,
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Merged from legacy checklist clauses 8.3.1 (Control of Nonconforming Products — Before Delivery) [na] + 8.3.3 (Control of Nonconforming Products — Concession) [na]; status and main text from 8.3.1. Clause numbers cited in the text may use the legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 由舊版檢核表條款 8.3.1（不合格品管制 — 交付前） [na] + 8.3.3（不合格品管制 — 讓步） [na] 合併；狀態與主要說明取自 8.3.1，說明中引用的條款編號可能為舊編號。",
+      "original_text": "N/A",
+      "original_lang": "en",
+      "english_translation": "N/A",
+      "semantic_note": "Nonconforming product control before delivery not detailed.\n\n[Merged from legacy clause 8.3.3 (Control of Nonconforming Products — Concession), status na] Concession for nonconforming products.",
+      "within_clause_deltas": [],
+      "legacy_iso_clause": [
+        "8.3.1",
+        "8.3.3"
+      ],
+      "merged_from": [
+        {
+          "legacy_iso_clause": "8.3.1",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": "N/A",
+          "method": "llm_analysis",
+          "text_source": true
+        },
+        {
+          "legacy_iso_clause": "8.3.3",
+          "status": "na",
+          "confidence": 0.25,
+          "regulation_ref": "N/A",
+          "method": "llm_analysis",
+          "text_source": false
+        }
+      ]
+    },
+    "8.3.3": {
+      "iso_clause": "8.3.3",
       "status": "na",
       "regulation_ref": "N/A",
       "rationale_en": "No specific mention of post-delivery nonconforming product control.",
       "rationale_zh": "未提及交付後不合格品管制。",
       "method": "llm_analysis",
       "confidence": 0.25,
-      "notes": "",
+      "notes": "[ISO 13485:2016 renumbering 2026-12] Mapped against legacy checklist clause 8.3.2 (Control of Nonconforming Products — After Delivery); a clause number cited in the text above may use that legacy numbering. / [2026-12 ISO 13485:2016 條款重新編號] 本對應原依舊版檢核表條款 8.3.2（不合格品管制 — 交付後） 分析，上方說明引用的條款編號可能為舊編號。",
       "original_text": "N/A",
       "original_lang": "en",
       "english_translation": "N/A",
       "semantic_note": "Post-delivery control of nonconforming products.",
-      "within_clause_deltas": []
-    },
-    "8.3.3": {
-      "iso_clause": "8.3.3",
-      "status": "na",
-      "regulation_ref": "N/A",
-      "rationale_en": "No specific mention of concession for nonconforming products.",
-      "rationale_zh": "未提及不合格品讓步。",
-      "method": "llm_analysis",
-      "confidence": 0.25,
-      "notes": "",
-      "original_text": "N/A",
-      "original_lang": "en",
-      "english_translation": "N/A",
-      "semantic_note": "Concession for nonconforming products.",
-      "within_clause_deltas": []
+      "within_clause_deltas": [],
+      "legacy_iso_clause": "8.3.2"
     },
     "8.3.4": {
       "iso_clause": "8.3.4",
@@ -1114,7 +1167,7 @@
       "requirement_en": "Korea adopted UDI system from January 2024. Class III/IV implantable devices first, phased rollout through 2027.",
       "requirement_zh": "韩国于 2024 年 1 月开始采用 UDI 系统。首先是 III 类和 IV 类植入式医疗器械，并在 2027 年前分阶段推广。",
       "related_iso_clauses": [
-        "8.3"
+        "8.3.1"
       ],
       "audit_impact": "major",
       "audit_question_en": "Is there a documented plan for UDI implementation, including timelines and device classifications?",
@@ -1132,7 +1185,10 @@
       "english_translation": null,
       "semantic_note": "Manufacturers must track the implementation schedule and ensure compliance with UDI requirements for their specific device classifications.",
       "is_within_clause_delta": false,
-      "within_clause_delta_vs_iso": null
+      "within_clause_delta_vs_iso": null,
+      "legacy_related_iso_clauses": [
+        "8.3"
+      ]
     },
     {
       "req_id": "KR_MFDS-003",
@@ -1249,5 +1305,6 @@
   "content_quality": "ok",
   "needs_reanalysis": false,
   "deprecated_warning": false,
-  "amended_laws": {}
+  "amended_laws": {},
+  "checklist_numbering": "ISO13485:2016-r2026.12"
 }

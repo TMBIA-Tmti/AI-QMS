@@ -32,6 +32,21 @@ __all__ = [
 ]
 
 
+def _num(value) -> float:
+    """A stored confidence as a number (0.0 for null / text / anything odd).
+
+    Profiles built by a model may carry ``"confidence": null`` or "high";
+    ``conf > 0`` and ``+=`` raised TypeError on those and lost the report.
+    """
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if num == num else 0.0  # NaN → 0
+
+
 def generate_crossref_validation_report(
     regulation_ids: list[str],
 ) -> dict:
@@ -92,16 +107,20 @@ def generate_crossref_validation_report(
 
     # Build per-clause cross-reference
     clauses = []
-    clause_keys = sorted(
-        ISO_13485_CHECKLIST.keys(),
-        key=lambda x: [int(p) for p in x.split(".")],
-    )
+    # Keys come from today's checklist itself (never stored ids), so the
+    # direct lookup below cannot miss.  clause_sort_key: numeric order that
+    # also tolerates a non-numeric part instead of raising ValueError.
+    from src.analysis.clause_numbering import clause_sort_key
+    clause_keys = sorted(ISO_13485_CHECKLIST.keys(), key=clause_sort_key)
 
     for clause_id in clause_keys:
         clause_info = ISO_13485_CHECKLIST[clause_id]
         clause_entry = {
             "clause_id": clause_id,
             "title": clause_info.get("title", ""),
+            # English / Japanese titles for en / ja output (same checklist entry).
+            "title_en": clause_info.get("title_en", ""),
+            "title_ja": clause_info.get("title_ja", ""),
             "audit_impact": clause_info.get("audit_impact", ""),
             "audit_question": clause_info.get("audit_question", ""),
             "countries": {},
@@ -138,7 +157,7 @@ def generate_crossref_validation_report(
                 # Update stats
                 stats = country_stats[reg_id]
                 stats["mapped_count"] += 1
-                stats["total_confidence"] += mapping.get("confidence", 0.0)
+                stats["total_confidence"] += _num(mapping.get("confidence", 0.0))
             else:
                 country_data.update(
                     {
@@ -262,6 +281,19 @@ _IMPACT_LABELS = {
     "major": "🟡",
     "minor": "🟢",
 }
+
+
+def _clause_title(clause: dict, language_mode: str) -> str:
+    """Clause title in the report language: ``title_en`` / ``title_ja`` for
+    English / Japanese output, the Chinese ``title`` otherwise (and as the
+    fallback when a translation is missing, e.g. a report built by older code).
+    """
+    mode = language_mode or ""
+    if mode.startswith("ja"):
+        return clause.get("title_ja") or clause.get("title_en") or clause.get("title", "")
+    if mode.startswith("en"):
+        return clause.get("title_en") or clause.get("title", "")
+    return clause.get("title", "")
 
 
 def format_crossref_report_markdown(
@@ -396,13 +428,13 @@ def format_crossref_report_markdown(
 
     for clause in clauses:
         impact_icon = _IMPACT_LABELS.get(clause.get("audit_impact", ""), "")
-        row = f"| {clause['clause_id']} | {clause['title']} | {impact_icon} |"
+        row = f"| {clause['clause_id']} | {_clause_title(clause, language_mode)} | {impact_icon} |"
         for reg_id in reg_ids:
             country_data = clause.get("countries", {}).get(reg_id, {})
             status = country_data.get("status", "not_mapped")
             status_info = _STATUS_LABELS.get(status, _STATUS_LABELS["not_mapped"])
             ref = country_data.get("regulation_ref", "")
-            conf = country_data.get("confidence", 0)
+            conf = _num(country_data.get("confidence", 0))
 
             cell = f"{status_info['icon']}"
             if ref:
@@ -575,7 +607,7 @@ def format_crossref_report_markdown(
             if not has_original:
                 continue
 
-            lines.append(f"### {clause['clause_id']} — {clause['title']}")
+            lines.append(f"### {clause['clause_id']} — {_clause_title(clause, language_mode)}")
             lines.append("")
             for reg_id in reg_ids:
                 country_data = clause.get("countries", {}).get(reg_id, {})

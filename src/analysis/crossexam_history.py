@@ -56,6 +56,11 @@ def build_record(run: dict):
                 "flagged_for_ra": fl,
                 "rounds": n,
                 "verdict": r.get("verdict"),
+                # Which clause numbering ``clause_id`` uses.  Absent in a run
+                # stored before the 2026-12 renumbering → None → "legacy", so
+                # the exporters translate the id before looking it up in
+                # today's checklist (clause_numbering.checklist_key_for).
+                "checklist_numbering": r.get("checklist_numbering"),
             }
         )
         u = p5.get("llm_usage") or {}
@@ -101,11 +106,10 @@ def save_run_record(run_id: str, base: Optional[str] = None) -> bool:
         rec = build_record(run)
         if rec is None:
             return False
-        store = get_crossexam_store()
-        old = store.get_record_by_run_id(run_id)
-        if old is not None:
-            store.delete_record(old.record_id)
-        store.save_record(rec)
+        # save_record upserts by run_id under the store lock in ONE write.
+        # The former delete_record + save_record were two writes: a crash
+        # between them lost the run's history record.
+        get_crossexam_store().save_record(rec)
         return True
     except Exception as exc:
         logger.warning("cross-exam history save failed for %s: %r", run_id, exc)

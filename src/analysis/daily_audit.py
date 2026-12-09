@@ -27,13 +27,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from src.database.daily_crossexam_store import DailySamplingRecord
+from src.analysis.clause_numbering import checklist_key_for as _checklist_key_for
 from src.analysis.compliance_rules import get_audit_question as _get_audit_question, get_checklist as _get_checklist
+from src.llm_providers import LLMCallError, is_llm_error_response, llm_error_message
 from src.utils.safe_io import atomic_write_json
 
 logger = logging.getLogger(__name__)
@@ -42,9 +47,12 @@ __all__ = [
     "DailyAuditResult",
     "MetaReviewResult",
     "AuditFeedback",
+    "DailyAuditError",
     "run_daily_sampling_crossexam",
     "run_daily_audit",
     "run_10day_meta_review",
+    "find_daily_audit_for_date",
+    "daily_audit_failure_message",
     "get_daily_audit_history",
     "get_latest_meta_review",
     "export_daily_audit_word",
@@ -825,6 +833,91 @@ Respond in the following JSON format:
 
 
 # ============================================================
+# Failure type + coercion of model-supplied fields
+# ============================================================
+
+
+class DailyAuditError(RuntimeError):
+    """A daily audit / sampling run / 10-day meta review could not be scored.
+
+    Raised when a model call failed (``completion()`` returned its
+    ``[ERROR]`` reply) or the reply held no usable JSON / score.  Such a run
+    is NOT saved, enters no score history and sends no deviation
+    announcement — a failed call used to be stored as a score of 0 and then
+    reported as a "deviation".
+    """
+
+
+_SCORE_TEXT_RE = re.compile(r"\s*([-+]?\d+(?:\.\d+)?)\s*(?:%|/\s*100(?:\.0+)?)?\s*")
+
+
+def _coerce_score(value) -> Optional[float]:
+    """Return a 0-100 score from a model-supplied value, or None.
+
+    Accepts a number or a string such as "85", "85/100" or "85%" and clamps
+    it to 0-100.  Anything else (None, "N/A", a bool, a dict, NaN) is not a
+    score: the caller treats it as missing / a failed audit, never as 0.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        match = _SCORE_TEXT_RE.fullmatch(value)
+        if not match:
+            return None
+        number = float(match.group(1))
+    else:
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return max(0.0, min(100.0, number))
+
+
+def _as_text(value) -> str:
+    """Model-supplied text field → str (None → "", list → one line per item).
+
+    The models are told to answer ``null`` for "no deviation"; stored as
+    None it later broke ``deviation_summary[:200]`` and the exports.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(_as_text(v) for v in value if v is not None)
+    return str(value)
+
+
+def _text_list(value) -> list[str]:
+    """Model-supplied list of strings (a single string becomes one item)."""
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    return [t for t in (_as_text(v) for v in value if v is not None) if t.strip()]
+
+
+def _dict_list(value) -> list[dict]:
+    """Keep only the dict entries of a model-supplied list (exports call .get on them)."""
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, dict)]
+
+
+def _score_map(value) -> dict[str, float]:
+    """Model-supplied {country: score} → only the entries that are valid scores."""
+    if not isinstance(value, dict):
+        return {}
+    scores: dict[str, float] = {}
+    for key, raw in value.items():
+        score = _coerce_score(raw)
+        if score is not None:
+            scores[str(key)] = score
+    return scores
+
+
+# ============================================================
 # Data classes
 # ============================================================
 
@@ -860,26 +953,29 @@ class DailyAuditResult:
     ):
         self.audit_id = audit_id or f"audit_{int(time.time())}"
         self.audit_date = audit_date or datetime.now().strftime("%Y-%m-%d")
-        self.dim_a_score = dim_a_score
-        self.dim_a_checks = dim_a_checks or []
-        self.dim_a_summary = dim_a_summary
-        self.dim_a_score_rationale = dim_a_score_rationale
-        self.dim_b_score = dim_b_score
-        self.dim_b_country_scores = dim_b_country_scores or {}
-        self.dim_b_findings = dim_b_findings or []
-        self.dim_b_summary = dim_b_summary
-        self.dim_b_score_rationale = dim_b_score_rationale
-        self.overall_score = overall_score
+        # Stored files may hold whatever an older version saved from the
+        # model (string scores, null texts, non-dict list items); normalise so
+        # the displays and exports never crash on them.
+        self.dim_a_score = _coerce_score(dim_a_score) or 0.0
+        self.dim_a_checks = _dict_list(dim_a_checks)
+        self.dim_a_summary = _as_text(dim_a_summary)
+        self.dim_a_score_rationale = _as_text(dim_a_score_rationale)
+        self.dim_b_score = _coerce_score(dim_b_score) or 0.0
+        self.dim_b_country_scores = _score_map(dim_b_country_scores)
+        self.dim_b_findings = _dict_list(dim_b_findings)
+        self.dim_b_summary = _as_text(dim_b_summary)
+        self.dim_b_score_rationale = _as_text(dim_b_score_rationale)
+        self.overall_score = _coerce_score(overall_score) or 0.0
         self.deviation_detected = deviation_detected
-        self.deviation_details = deviation_details
+        self.deviation_details = _as_text(deviation_details)
         self.model = model
         self.usage = usage or {}
         self.timestamp = timestamp or datetime.now().isoformat()
-        self.summary = summary
-        self.cross_validation = cross_validation or {}
+        self.summary = _as_text(summary)
+        self.cross_validation = cross_validation if isinstance(cross_validation, dict) else {}
         self.incomplete_data_warning = incomplete_data_warning
         self.incomplete_countries = incomplete_countries or []
-        self.sampling_details = sampling_details or {}
+        self.sampling_details = sampling_details if isinstance(sampling_details, dict) else {}
 
     def to_dict(self) -> dict:
         return {
@@ -957,13 +1053,19 @@ class MetaReviewResult:
         self.review_id = review_id or f"meta_{int(time.time())}"
         self.period_start = period_start
         self.period_end = period_end
-        self.daily_results = daily_results or []
-        self.avg_dim_a = avg_dim_a
-        self.avg_dim_b = avg_dim_b
-        self.trend_analysis = trend_analysis
-        self.recommendations = recommendations or []
-        self.deviation_summary = deviation_summary
-        self.country_trends = country_trends or {}
+        self.daily_results = _dict_list(daily_results)
+        self.avg_dim_a = _coerce_score(avg_dim_a) or 0.0
+        self.avg_dim_b = _coerce_score(avg_dim_b) or 0.0
+        self.trend_analysis = _as_text(trend_analysis)
+        self.recommendations = _text_list(recommendations)
+        # null from the model ("no deviation") used to break
+        # ``deviation_summary[:200]`` in report_api and the exports.
+        self.deviation_summary = _as_text(deviation_summary)
+        self.country_trends = (
+            {str(k): _as_text(v) for k, v in country_trends.items()}
+            if isinstance(country_trends, dict)
+            else {}
+        )
         self.model = model
         self.usage = usage or {}
         self.timestamp = timestamp or datetime.now().isoformat()
@@ -1131,6 +1233,7 @@ def run_daily_sampling_crossexam(
 
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     clause_results: list[dict] = []
+    failed_docs: list[str] = []
 
     for doc_id, doc_rows in doc_groups.items():
         try:
@@ -1144,29 +1247,61 @@ def run_daily_sampling_crossexam(
                 run_id=f"daily_{datetime.now().strftime('%Y%m%d')}",
             )
 
+            if (
+                qa_result.get("failed")
+                or qa_result.get("error")
+                or qa_result.get("skipped")
+            ):
+                # The QA model call failed — or was skipped (token budget
+                # exhausted), which returns a placeholder overall_score of 0
+                # without the "failed" flag.  Neither is an audit: its text is
+                # not a summary and its 0 is not this document's QA score.
+                logger.error(
+                    "Daily sampling QA audit %s for doc %s: %s",
+                    "skipped" if qa_result.get("skipped") else "failed",
+                    doc_id,
+                    qa_result.get("error") or qa_result.get("summary", ""),
+                )
+                failed_docs.append(doc_id)
+                continue
+
             for audit_item in qa_result.get("clause_audits", []):
+                if not isinstance(audit_item, dict):
+                    continue
                 cid = audit_item.get("clause_id", "")
                 matched_row = next((r for r in doc_rows if r.clause_id == cid), None)
                 original_rounds = []
                 clause_title = ""
                 audit_question = ""
                 verdict = ""
+                # The sampled run may predate the checklist renumbering: its
+                # rows then carry legacy clause ids, which must be translated
+                # before they are looked up in today's checklist (the stored
+                # id itself is kept — history is not rewritten).
+                _numbering = (
+                    getattr(matched_row, "checklist_numbering", None)
+                    if matched_row
+                    else getattr(state, "checklist_numbering", None)
+                )
                 if matched_row:
                     original_rounds = matched_row.verification_rounds or []
                     clause_title = getattr(matched_row, "clause_title", "")
                     _checklist = _get_checklist("ISO_13485")
-                    _clause_info = _checklist.get(cid, {})
+                    _clause_info = _checklist.get(_checklist_key_for(cid, _numbering), {})
                     audit_question = _get_audit_question(_clause_info, lang=lang) if _clause_info else getattr(matched_row, "audit_question", "")
                     verdict = getattr(matched_row, "verdict", "")
 
                 clause_results.append(
                     {
                         "clause_id": cid,
+                        "checklist_numbering": _numbering,
                         "doc_id": doc_id,
                         "clause_title": clause_title,
                         "audit_question": audit_question,
                         "verdict": verdict,
-                        "score": audit_item.get("score", 0),
+                        # None when the QA auditor gave no (valid) score for
+                        # this clause — it is left out of averages, not a 0.
+                        "score": _coerce_score(audit_item.get("score")),
                         "question_quality": audit_item.get(
                             "question_quality", "unknown"
                         ),
@@ -1191,8 +1326,8 @@ def run_daily_sampling_crossexam(
                     }
                 )
 
-            qa_summary = qa_result.get("summary", "")
-            qa_recommendations = qa_result.get("recommendations", [])
+            qa_summary = _as_text(qa_result.get("summary"))
+            qa_recommendations = _text_list(qa_result.get("recommendations"))
             if qa_summary or qa_recommendations:
                 clause_results.append(
                     {
@@ -1200,7 +1335,7 @@ def run_daily_sampling_crossexam(
                         "doc_id": doc_id,
                         "summary": qa_summary,
                         "recommendations": qa_recommendations,
-                        "overall_score": qa_result.get("overall_score", 0),
+                        "overall_score": _coerce_score(qa_result.get("overall_score")),
                     }
                 )
 
@@ -1210,11 +1345,22 @@ def run_daily_sampling_crossexam(
 
         except Exception as e:
             logger.error("Daily sampling QA audit failed for doc %s: %s", doc_id, e)
+            failed_docs.append(doc_id)
 
     duration = _time.time() - start_time
 
-    total_agreed = sum(1 for c in clause_results if c.get("agreed"))
-    total_flagged = sum(1 for c in clause_results if c.get("flagged"))
+    # The per-document summary entries ("_qa_doc_summary") are not clauses:
+    # counting them inflated total_clauses and diluted Dim B's agreement rate.
+    audited_clauses = [c for c in clause_results if not c.get("_qa_doc_summary")]
+    if failed_docs and not audited_clauses:
+        # Every QA call failed: there is nothing to audit.  Saving an empty
+        # record would make run_daily_audit score yesterday's data as today's.
+        raise DailyAuditError(
+            f"QA audit failed for every sampled document ({', '.join(failed_docs[:5])})"
+        )
+
+    total_agreed = sum(1 for c in audited_clauses if c.get("agreed"))
+    total_flagged = sum(1 for c in audited_clauses if c.get("flagged"))
 
     record = DailySamplingRecord(
         source_run_id=state.run_id,
@@ -1225,7 +1371,7 @@ def run_daily_sampling_crossexam(
         total_rows_available=len(rows_with_debates),
         sampled_row_ids=[r.row_id for r in sampled_rows],
         clauses=clause_results,
-        total_clauses=len(clause_results),
+        total_clauses=len(audited_clauses),
         total_agreed=total_agreed,
         total_flagged=total_flagged,
         total_rounds=0,
@@ -1234,14 +1380,16 @@ def run_daily_sampling_crossexam(
         llm_model=model,
         duration_seconds=duration,
         lang=lang,
+        failed_doc_ids=failed_docs,
     )
 
     daily_store = get_daily_crossexam_store()
     daily_store.save_record(record)
 
     logger.info(
-        "Daily sampling QA audit complete: %d clauses audited, %.1fs",
+        "Daily sampling QA audit complete: %d clauses audited, %d document(s) failed, %.1fs",
         record.total_clauses,
+        len(failed_docs),
         duration,
     )
     return record
@@ -1281,9 +1429,27 @@ def run_daily_audit(
 
     Returns:
         DailyAuditResult with scores and findings
-    """
-    from src.database.daily_crossexam_store import get_daily_crossexam_store
 
+    Raises:
+        DailyAuditError: a dimension's model call failed or its reply held
+            no valid score.  Nothing is saved, no deviation is detected and
+            the score history is unchanged.
+    """
+    from src.database.daily_crossexam_store import (
+        DailyCrossExamStore,
+        get_daily_crossexam_store,
+    )
+
+    if store is not None and not isinstance(store, DailyCrossExamStore):
+        # The report API used to pass the PIPELINE CrossExamStore here: its
+        # records have no sampling fields (source_run_id, sample_rate, …), so
+        # every API-triggered audit crashed with an AttributeError (HTTP 500).
+        logger.warning(
+            "run_daily_audit: ignoring store of type %s — the daily audit "
+            "reads the DailyCrossExamStore",
+            type(store).__name__,
+        )
+        store = None
     if store is None:
         store = get_daily_crossexam_store()
 
@@ -1300,7 +1466,17 @@ def run_daily_audit(
 
     latest_record = records[0]
     clauses = latest_record.clauses or []
-    clause_scores = [c.get("score", 0) for c in clauses if c.get("score") is not None]
+    # A clause the QA auditor did not score (None / missing / not a number)
+    # is left out of the average instead of counting as 0.
+    clause_scores = [
+        s
+        for s in (
+            _coerce_score(c.get("score"))
+            for c in clauses
+            if isinstance(c, dict) and not c.get("_qa_doc_summary")
+        )
+        if s is not None
+    ]
     hallucination_count = sum(1 for c in clauses if c.get("hallucination_detected"))
     sampling_details = {
         "source_run_id": latest_record.source_run_id,
@@ -1366,24 +1542,29 @@ def run_daily_audit(
         except Exception as e:
             dim_b_err = e
 
-    if dim_a_result is not None:
-        result.dim_a_score = dim_a_result.get("dim_a_score", 0.0)
-        result.dim_a_checks = dim_a_result.get("checks", [])
-        result.dim_a_summary = dim_a_result.get("summary", "")
-        result.dim_a_score_rationale = dim_a_result.get("score_rationale", "")
-    if dim_a_err is not None:
-        logger.error("Dim A audit failed: %s", dim_a_err)
-        result.dim_a_summary = f"Dim A audit failed: {str(dim_a_err)[:200]}"
+    # A dimension that failed has NO score.  Averaging it in as 0 used to
+    # save a fake low score, report a deviation and pollute the history, so
+    # the whole audit fails instead: nothing below runs, nothing is saved.
+    if dim_a_err is not None or dim_b_err is not None:
+        reasons = []
+        for label, err in (("Dim A", dim_a_err), ("Dim B", dim_b_err)):
+            if err is None:
+                continue
+            logger.error("%s audit failed: %s", label, err)
+            text = str(err).strip() or type(err).__name__
+            reasons.append((text if text.startswith(label) else f"{label}: {text}")[:200])
+        raise DailyAuditError("; ".join(reasons)) from (dim_a_err or dim_b_err)
 
-    if dim_b_result is not None:
-        result.dim_b_score = dim_b_result.get("dim_b_score", 0.0)
-        result.dim_b_country_scores = dim_b_result.get("country_scores", {})
-        result.dim_b_findings = dim_b_result.get("findings", [])
-        result.dim_b_summary = dim_b_result.get("summary", "")
-        result.dim_b_score_rationale = dim_b_result.get("score_rationale", "")
-    if dim_b_err is not None:
-        logger.error("Dim B audit failed: %s", dim_b_err)
-        result.dim_b_summary = f"Dim B audit failed: {str(dim_b_err)[:200]}"
+    result.dim_a_score = dim_a_result["dim_a_score"]
+    result.dim_a_checks = _dict_list(dim_a_result.get("checks"))
+    result.dim_a_summary = _as_text(dim_a_result.get("summary"))
+    result.dim_a_score_rationale = _as_text(dim_a_result.get("score_rationale"))
+
+    result.dim_b_score = dim_b_result["dim_b_score"]
+    result.dim_b_country_scores = _score_map(dim_b_result.get("country_scores"))
+    result.dim_b_findings = _dict_list(dim_b_result.get("findings"))
+    result.dim_b_summary = _as_text(dim_b_result.get("summary"))
+    result.dim_b_score_rationale = _as_text(dim_b_result.get("score_rationale"))
 
     # ---- Overall score ----
     result.overall_score = (result.dim_a_score + result.dim_b_score) / 2
@@ -1478,8 +1659,27 @@ def _run_dim_a(
         stream=False,
     )
 
-    response_text = response.get("content", "")
-    parsed = _parse_json_response(response_text)
+    return _checked_dimension_reply(response, "dim_a_score", "Dim A")
+
+
+def _checked_dimension_reply(response, score_key: str, label: str) -> dict:
+    """Parse one dimension's model reply; raise when it cannot be scored.
+
+    ``completion()`` does not raise on failure, it returns ``[ERROR] …`` text:
+    parsed unchecked, that text became a score of 0 and the "summary".
+    """
+    if is_llm_error_response(response):
+        raise LLMCallError(
+            f"{label}: model call failed: {llm_error_message(response)}",
+            response if isinstance(response, dict) else None,
+        )
+    parsed = _parse_json_response(response.get("content", ""))
+    score = _coerce_score(parsed.get(score_key))
+    if score is None:
+        raise DailyAuditError(
+            f"{label}: the model reply holds no valid {score_key} (0-100)"
+        )
+    parsed[score_key] = score
     return parsed
 
 
@@ -1575,9 +1775,7 @@ def _run_dim_b(
         stream=False,
     )
 
-    response_text = response.get("content", "")
-    parsed = _parse_json_response(response_text)
-    return parsed
+    return _checked_dimension_reply(response, "dim_b_score", "Dim B")
 
 
 def _run_cross_validation(
@@ -1588,7 +1786,7 @@ def _run_cross_validation(
 
     Method 1 – Temporal Drift:
         Compare today's scores against the rolling 30-day historical average
-        stored in DailyCrossExamStore.  Detects whether the LLM is becoming
+        of the saved daily audit results.  Detects whether the LLM is becoming
         progressively more lenient or strict over time.
 
     Method 2 – Country Imbalance:
@@ -1609,8 +1807,6 @@ def _run_cross_validation(
     """
     from datetime import datetime, timedelta
 
-    from src.database.daily_crossexam_store import get_daily_crossexam_store
-
     cross_val: dict = {}
 
     # ------------------------------------------------------------------
@@ -1619,12 +1815,11 @@ def _run_cross_validation(
     today_str = datetime.now().strftime("%Y-%m-%d")
     cutoff_str = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
 
-    store = get_daily_crossexam_store()
-    historical = [
-        r
-        for r in store.get_all_records()
-        if r.date < today_str and r.date >= cutoff_str and r.overall_score > 0
-    ]
+    # The scores live in the saved DailyAuditResult files.  This used to read
+    # DailySamplingRecord.overall_score, which nothing ever fills in (always
+    # 0), so the history was always empty and the drift check never ran.
+    # One result per day (the newest), failed audits excluded.
+    historical = _latest_scored_audit_per_date(since=cutoff_str, before=today_str)
 
     if len(historical) < 3:
         cross_val["temporal_drift"] = {
@@ -1758,7 +1953,8 @@ def run_10day_meta_review(
 ) -> MetaReviewResult:
     """Run 10-day meta review of daily audit results.
 
-    Aggregates up to 10 most recent daily audit results and analyzes trends.
+    Aggregates the newest successful daily audit of each of the last 10
+    calendar days that have one, and analyzes trends.
 
     Args:
         llm_completion_fn: LLM completion function
@@ -1770,11 +1966,17 @@ def run_10day_meta_review(
 
     Returns:
         MetaReviewResult with trend analysis and recommendations
+
+    Raises:
+        DailyAuditError: the model call failed or its reply held no JSON
+            object.  Nothing is saved (a failure used to be saved as a
+            review with average 0 and "Meta review failed" as its trend).
     """
     _lang_key = _get_prompt_lang(lang)
 
-    # Load recent daily audit results
-    daily_results = get_daily_audit_history(limit=10)
+    # One result per calendar day (the newest): taking the last 10 FILES let
+    # several audits of one day fill the whole "10-day" window.
+    daily_results = _latest_scored_audit_per_date(max_dates=10)
     if not daily_results:
         return MetaReviewResult(
             trend_analysis="No daily audit results available for meta review.",
@@ -1814,10 +2016,14 @@ def run_10day_meta_review(
         {"role": "user", "content": user_prompt},
     ]
 
+    # The averages are computed from the daily results, not taken from the
+    # model (which may answer a string, null or a wrong number).
     result = MetaReviewResult(
         period_start=period_start,
         period_end=period_end,
         daily_results=[r.to_dict() for r in daily_results],
+        avg_dim_a=round(sum(r.dim_a_score for r in daily_results) / len(daily_results), 2),
+        avg_dim_b=round(sum(r.dim_b_score for r in daily_results) / len(daily_results), 2),
     )
 
     try:
@@ -1828,23 +2034,30 @@ def run_10day_meta_review(
             max_tokens=max_tokens,
             stream=False,
         )
-
-        response_text = response.get("content", "")
-        usage = response.get("usage", {})
-        result.model = response.get("model", model)
-        result.usage = usage
-
-        parsed = _parse_json_response(response_text)
-        result.avg_dim_a = parsed.get("avg_dim_a", 0.0)
-        result.avg_dim_b = parsed.get("avg_dim_b", 0.0)
-        result.trend_analysis = parsed.get("trend_analysis", "")
-        result.recommendations = parsed.get("recommendations", [])
-        result.deviation_summary = parsed.get("deviation_summary", "")
-        result.country_trends = parsed.get("country_trends", {})
-
     except Exception as e:
-        logger.error(f"Meta review failed: {e}")
-        result.trend_analysis = f"Meta review failed: {str(e)[:200]}"
+        logger.error("Meta review failed: %s", e)
+        raise DailyAuditError(f"Meta review: model call failed: {str(e)[:200]}") from e
+
+    if is_llm_error_response(response):
+        message = f"Meta review: model call failed: {llm_error_message(response)[:200]}"
+        logger.error(message)
+        raise DailyAuditError(message)
+
+    parsed = _parse_json_response(response.get("content", ""))
+    if parsed.get("_parse_fallback"):
+        logger.error("Meta review: the model reply holds no JSON object")
+        raise DailyAuditError("Meta review: the model reply holds no JSON object")
+
+    result.model = response.get("model", model)
+    result.usage = response.get("usage") or {}
+    result.trend_analysis = _as_text(parsed.get("trend_analysis"))
+    result.recommendations = _text_list(parsed.get("recommendations"))
+    result.deviation_summary = _as_text(parsed.get("deviation_summary"))
+    result.country_trends = (
+        {str(k): _as_text(v) for k, v in parsed["country_trends"].items()}
+        if isinstance(parsed.get("country_trends"), dict)
+        else {}
+    )
 
     # Save to disk
     _save_meta_review(result)
@@ -1980,19 +2193,21 @@ def get_daily_audit_history(limit: int = 30) -> list[DailyAuditResult]:
         limit: Maximum number of records to return
 
     Returns:
-        List of DailyAuditResult sorted by date descending
+        List of DailyAuditResult sorted by date descending.  Only real
+        (scored) audits: legacy failed audits stored with score 0 are not
+        listed, so they cannot count as "audit dates" for the meta review
+        either.  ``limit`` counts the returned records.
     """
     AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    files = sorted(AUDIT_DIR.glob("daily_*.json"), reverse=True)
-
-    results = []
-    for f in files[:limit]:
-        try:
-            with open(f, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            results.append(DailyAuditResult.from_dict(data))
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Failed to load audit file {f}: {e}")
+    results: list[DailyAuditResult] = []
+    # Same hardened loaders as the per-date lookups: a malformed legacy file
+    # (null fields) is skipped, never raised.
+    for _date_str, path in _daily_audit_files_newest_first():
+        if len(results) >= limit:
+            break
+        result = _load_daily_audit_file(path)
+        if result is not None and _is_scored_audit(result):
+            results.append(result)
     return results
 
 
@@ -2011,6 +2226,130 @@ def get_latest_meta_review() -> Optional[MetaReviewResult]:
         return None
 
 
+# ``_save_daily_audit`` writes daily_<date>_<HH-MM-SS>.json; very old files
+# are daily_<date>.json (they sort as the oldest of their day).
+_DAILY_AUDIT_FILE_RE = re.compile(
+    r"^daily_(\d{4}-\d{2}-\d{2})(?:_(\d{2}-\d{2}-\d{2}))?\.json$"
+)
+
+# Texts that older versions stored as a dimension "summary" when the model
+# call had failed (the audit was then saved with a fake score).
+_LEGACY_FAILURE_PREFIXES = ("[ERROR]", "Dim A audit failed", "Dim B audit failed")
+
+
+def _is_scored_audit(result: DailyAuditResult) -> bool:
+    """False for a saved result that is really a failed audit.
+
+    Failed audits are no longer saved, but older versions stored them with
+    a score of 0 and the error text as the summary; those are not scores and
+    must not enter the history, the drift check or the meta review.
+    """
+    # A legacy file may hold null / non-numeric fields: coerce, never raise.
+    score = _coerce_score(getattr(result, "overall_score", None))
+    if score is None or not score > 0:
+        return False
+    for text in (getattr(result, "dim_a_summary", None), getattr(result, "dim_b_summary", None)):
+        if isinstance(text, str) and text.lstrip().startswith(_LEGACY_FAILURE_PREFIXES):
+            return False
+    return True
+
+
+def _daily_audit_files_newest_first() -> list[tuple[str, Path]]:
+    """[(audit date, file)] of the saved daily audits, newest first."""
+    if not AUDIT_DIR.exists():
+        return []
+    entries = []
+    for path in AUDIT_DIR.glob("daily_*.json"):
+        match = _DAILY_AUDIT_FILE_RE.match(path.name)
+        if match:
+            entries.append((match.group(1), match.group(2) or "", path))
+    entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+    return [(date_str, path) for date_str, _time_str, path in entries]
+
+
+def _load_daily_audit_file(path: Path) -> Optional[DailyAuditResult]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Failed to load audit file %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return DailyAuditResult.from_dict(data)
+    except (TypeError, AttributeError, KeyError, ValueError) as exc:
+        # One malformed file must not break the lookup of the others.
+        logger.warning("Skipping malformed audit file %s: %s", path, exc)
+        return None
+
+
+def _latest_scored_audit_per_date(
+    *,
+    max_dates: Optional[int] = None,
+    since: Optional[str] = None,
+    before: Optional[str] = None,
+) -> list[DailyAuditResult]:
+    """The newest successful audit of each calendar day, newest day first.
+
+    Args:
+        max_dates: stop after this many days.
+        since: only days on or after this date ("YYYY-MM-DD").
+        before: only days strictly before this date.
+    """
+    picked: set[str] = set()
+    results: list[DailyAuditResult] = []
+    for date_str, path in _daily_audit_files_newest_first():
+        if before and date_str >= before:
+            continue
+        if since and date_str < since:
+            break  # files are sorted newest first: the rest is older still
+        if date_str in picked:
+            continue
+        result = _load_daily_audit_file(path)
+        if result is None or not _is_scored_audit(result):
+            continue  # an older file of the same day may still be good
+        picked.add(date_str)
+        results.append(result)
+        if max_dates and len(results) >= max_dates:
+            break
+    return results
+
+
+def find_daily_audit_for_date(date) -> Optional[DailyAuditResult]:
+    """Newest successful daily audit saved for ``date`` ("YYYY-MM-DD"), or None.
+
+    The chat's "already ran today" check looked for daily_<date>.json, but
+    results are saved as daily_<date>_<HH-MM-SS>.json, so it never matched:
+    the audit prompt came back in every session and each accepted run cost a
+    full set of model calls.
+    """
+    date_str = str(date)[:10]
+    for file_date, path in _daily_audit_files_newest_first():
+        if file_date != date_str:
+            continue
+        result = _load_daily_audit_file(path)
+        if result is not None and _is_scored_audit(result):
+            return result
+    return None
+
+
+_FAILURE_MESSAGES = {
+    "zh": "Eira：⚠️ 每日稽核失敗：{reason}\n本次稽核結果未儲存，也不計入分數歷史。",
+    "en": "Eira: ⚠️ Daily audit failed: {reason}\nThe audit result was not saved and is not part of the score history.",
+    "ja": "Eira：⚠️ 日次監査に失敗しました：{reason}\n今回の監査結果は保存されず、スコア履歴にも含まれません。",
+}
+
+
+def daily_audit_failure_message(error, lang: str = "zh-TW") -> str:
+    """User-facing "daily audit failed: <short reason>" text (zh / en / ja)."""
+    reason = str(error).strip() or type(error).__name__
+    if reason.startswith("[ERROR]"):
+        reason = reason[len("[ERROR]"):].strip()
+    if len(reason) > 200:
+        reason = reason[:200] + "…"
+    return _FAILURE_MESSAGES[_get_prompt_lang(lang)].format(reason=reason)
+
+
 # ============================================================
 # Response parsing
 # ============================================================
@@ -2024,11 +2363,11 @@ def _parse_json_response(response_text: str) -> dict:
     2. Direct json.loads on stripped text
     3. Find outermost { ... } and parse
     4. Try to extract score values from raw text with regex
-    5. Return summary with score 0 only as last resort
-    """
-    import re
 
-    text = response_text.strip()
+    The fallback dict carries ``_parse_fallback: True`` and has NO score key
+    when none was found: a missing score is a failed audit, never a 0.
+    """
+    text = (response_text or "").strip() if isinstance(response_text, str) else ""
 
     # Try to extract JSON from code fence (greedy to handle large blocks)
     json_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL)
@@ -2063,22 +2402,18 @@ def _parse_json_response(response_text: str) -> dict:
 
     # Fallback: try to extract scores from raw text with regex
     # This catches cases where JSON is malformed but scores are visible
-    fallback = {"summary": text[:500]}
+    fallback = {"summary": text[:500], "_parse_fallback": True}
     dim_a_match = re.search(r'"dim_a_score"\s*:\s*(\d+(?:\.\d+)?)', text)
     dim_b_match = re.search(r'"dim_b_score"\s*:\s*(\d+(?:\.\d+)?)', text)
     if dim_a_match:
         fallback["dim_a_score"] = float(dim_a_match.group(1))
-    else:
-        fallback["dim_a_score"] = 0.0
     if dim_b_match:
         fallback["dim_b_score"] = float(dim_b_match.group(1))
-    else:
-        fallback["dim_b_score"] = 0.0
 
     logger.warning(
-        "JSON parse fallback: extracted dim_a=%.0f, dim_b=%.0f from raw text",
-        fallback["dim_a_score"],
-        fallback["dim_b_score"],
+        "JSON parse fallback: extracted dim_a=%s, dim_b=%s from raw text",
+        fallback.get("dim_a_score"),
+        fallback.get("dim_b_score"),
     )
     return fallback
 
@@ -2380,6 +2715,13 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
 
     lk = _get_prompt_lang(lang)
 
+    # Number of checklist clauses, read from the checklist itself so the text
+    # below cannot drift from the code again (it said "71" for the old list).
+    try:
+        _n_iso_clauses = len(_get_checklist("ISO_13485"))
+    except Exception:
+        _n_iso_clauses = 67
+
     # ---- Localized labels ----
     _L = {
         "zh": {
@@ -2400,7 +2742,7 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                 "Agreement Level — 辯論結論：agree（同意）/ partial（部分同意）/ disagree（不同意）\n"
                 "MDSAP      — 醫療器材單一稽核計畫（美國/加拿大/巴西/澳洲/日本 5 國）\n"
                 "TFDA       — 臺灣食品藥物管理署；EU MDR — 歐盟醫療器材法規 2017/745\n"
-                "ISO 13485  — 醫療器材品質管理系統國際標準（71 條稽核問題的依據）\n"
+                f"ISO 13485  — 醫療器材品質管理系統國際標準（{_n_iso_clauses} 條稽核問題的依據）\n"
                 "score_rationale — AI 對評分依據的文字說明，解釋落在哪個分數區間及原因"
             ),
             "how_title": "作用原理",
@@ -2509,7 +2851,7 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                 "Agreement Level — Debate conclusion: agree / partial / disagree\n"
                 "MDSAP      — Medical Device Single Audit Program (US/CA/BR/AU/JP)\n"
                 "TFDA       — Taiwan FDA; EU MDR — EU Medical Device Regulation 2017/745\n"
-                "ISO 13485  — International standard for medical device QMS (basis of 71 audit questions)\n"
+                f"ISO 13485  — International standard for medical device QMS (basis of {_n_iso_clauses} audit questions)\n"
                 "score_rationale — AI's textual explanation of scoring basis, explaining which score band applies and why"
             ),
             "how_title": "How This Report Works",
@@ -2617,7 +2959,7 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                 "Agreement Level — 議論結論：agree / partial / disagree\n"
                 "MDSAP      — 医療機器単一監査プログラム（米/加/伯/豪/日 5カ国）\n"
                 "TFDA       — 台湾 FDA；EU MDR — EU 医療機器規則 2017/745\n"
-                "ISO 13485  — 医療機器 QMS 国際規格（71監査質問の基準）\n"
+                f"ISO 13485  — 医療機器 QMS 国際規格（{_n_iso_clauses}監査質問の基準）\n"
                 "score_rationale — AI のスコア根拠の説明"
             ),
             "how_title": "このレポートの仕組み",
@@ -2813,7 +3155,8 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
             row[2].text = str(clause.get("audit_question", ""))[:60]
             row[3].text = str(clause.get("verdict", ""))[:12]
             row[4].text = "✅" if clause.get("agreed") else "❌"
-            row[5].text = f"{clause.get('score', 0)}/100"
+            _row_score = _coerce_score(clause.get("score"))
+            row[5].text = f"{_row_score:.0f}/100" if _row_score is not None else "—"
             row[6].text = str(clause.get("question_quality", ""))
             row[7].text = "🚨" if clause.get("hallucination_detected") else "—"
 
@@ -2836,8 +3179,11 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
             if aq:
                 doc.add_paragraph(f"{L['audit_question']}: {aq}")
 
-            # Expected evidence from compliance rules — language-aware
-            _clause_def = _ISO_CL.get(cid, {})
+            # Expected evidence from compliance rules — language-aware.
+            # A record without a numbering stamp stores legacy clause ids.
+            _clause_def = _ISO_CL.get(
+                _checklist_key_for(cid, clause.get("checklist_numbering")), {}
+            )
             _exp_ev = (
                 _clause_def.get("expected_evidence_ja") if lang.startswith("ja")
                 else _clause_def.get("expected_evidence_en") if not lang.startswith("zh")
@@ -2850,15 +3196,18 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                     style="Quote",
                 )
 
-            rounds = clause.get("rounds", [])
+            # Stored rounds come straight from the models: any field may be
+            # null or not a string (a null overall_assessment used to make
+            # the whole Word export fail).
+            rounds = _dict_list(clause.get("rounds"))
             if rounds:
                 for rd in rounds:
                     round_num = rd.get("round", "?")
-                    analyzer = rd.get("analyzer", {})
-                    verifier = rd.get("verifier", {})
+                    analyzer = rd.get("analyzer") if isinstance(rd.get("analyzer"), dict) else {}
+                    verifier = rd.get("verifier") if isinstance(rd.get("verifier"), dict) else {}
 
-                    a_position = str(
-                        analyzer.get("position", analyzer.get("response", ""))
+                    a_position = _as_text(
+                        analyzer.get("position") or analyzer.get("response")
                     )[:500]
                     a_confidence = analyzer.get(
                         "confidence", analyzer.get("revised_confidence", "N/A")
@@ -2866,12 +3215,18 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                     a_evidence = analyzer.get(
                         "key_evidence", analyzer.get("additional_evidence", [])
                     )
+                    if isinstance(a_evidence, str):
+                        a_evidence = [a_evidence]
+                    elif not isinstance(a_evidence, list):
+                        a_evidence = []
 
                     v_agreement = verifier.get("agreement_level", "N/A")
                     v_challenges = verifier.get(
                         "challenges", verifier.get("remaining_concerns", [])
                     )
-                    v_assessment = verifier.get("overall_assessment", "")[:400]
+                    v_assessment = _as_text(
+                        verifier.get("overall_assessment") or verifier.get("assessment")
+                    )[:400]
 
                     doc.add_paragraph(f"── Round {round_num} ──").runs[
                         0
@@ -2889,7 +3244,7 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
                         for ch in v_challenges[:3]:
                             if isinstance(ch, dict):
                                 challenge_lines += (
-                                    f"\n  {L['challenge']}: {ch.get('point', str(ch))[:200]}"
+                                    f"\n  {L['challenge']}: {_as_text(ch.get('point') or ch)[:200]}"
                                 )
                             else:
                                 challenge_lines += f"\n  {L['challenge']}: {str(ch)[:200]}"
@@ -2899,13 +3254,16 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
             else:
                 doc.add_paragraph(L["no_rounds"])
 
-            qa_score = clause.get("score", 0)
+            _qa_num = _coerce_score(clause.get("score"))
+            qa_score = f"{_qa_num:.0f}" if _qa_num is not None else "—"
             qq = clause.get("question_quality", "unknown")
             aa = clause.get("answer_accuracy", "unknown")
             lc = clause.get("logic_consistency", "unknown")
             hal = clause.get("hallucination_detected", False)
-            hal_detail = clause.get("hallucination_details", "")
+            hal_detail = _as_text(clause.get("hallucination_details"))
             issues = clause.get("issues", [])
+            if not isinstance(issues, list):
+                issues = [issues] if issues else []
 
             qa_text = L["qa_result"].format(score=qa_score, qq=qq, aa=aa, lc=lc)
             if hal:
@@ -2925,9 +3283,10 @@ def export_daily_audit_word(result: DailyAuditResult, lang: str = "zh-TW") -> Pa
         doc.add_heading(L["qa_summary_title"], level=3)
         for entry in summary_entries:
             doc_id_s = entry.get("doc_id", "")
-            score_s = entry.get("overall_score", 0)
-            summary_s = entry.get("summary", "")
-            recs_s = entry.get("recommendations", [])
+            _doc_num = _coerce_score(entry.get("overall_score"))
+            score_s = f"{_doc_num:.0f}" if _doc_num is not None else "—"
+            summary_s = _as_text(entry.get("summary"))
+            recs_s = _text_list(entry.get("recommendations"))
             doc.add_paragraph(L["doc_score"].format(doc_id=doc_id_s, score=score_s)).runs[
                 0
             ].font.bold = True
@@ -3246,7 +3605,13 @@ def export_daily_audit_excel(result: DailyAuditResult, lang: str = "zh-TW") -> P
             cell = ws_sd.cell(row=1, column=col, value=h)
             cell.font = header_text_font
             cell.fill = header_fill
-        for row_idx, clause in enumerate(clauses, start=2):
+        # The per-document "_qa_doc_summary" entries are not clauses (they
+        # used to become blank rows); the QA fields are stored FLAT on each
+        # clause — "qa_audit" is only read as a fallback for nested data.
+        audit_clauses = [
+            c for c in clauses if isinstance(c, dict) and not c.get("_qa_doc_summary")
+        ]
+        for row_idx, clause in enumerate(audit_clauses, start=2):
             ws_sd.cell(row=row_idx, column=1, value=clause.get("clause_id", ""))
             ws_sd.cell(row=row_idx, column=2, value=clause.get("clause_title", ""))
             ws_sd.cell(row=row_idx, column=3, value=clause.get("doc_id", ""))
@@ -3258,25 +3623,25 @@ def export_daily_audit_excel(result: DailyAuditResult, lang: str = "zh-TW") -> P
             ws_sd.cell(
                 row=row_idx, column=7, value="Yes" if clause.get("flagged") else "No"
             )
-            ws_sd.cell(row=row_idx, column=8, value=len(clause.get("rounds", [])))
-            qa = clause.get("qa_audit", {})
-            ws_sd.cell(row=row_idx, column=9, value=qa.get("score", "") if qa else "")
+            ws_sd.cell(row=row_idx, column=8, value=len(_dict_list(clause.get("rounds"))))
+            qa = clause.get("qa_audit") if isinstance(clause.get("qa_audit"), dict) else {}
+
+            def _qa_field(key):
+                return clause[key] if key in clause else qa.get(key)
+
+            _qa_num = _coerce_score(_qa_field("score"))
+            ws_sd.cell(row=row_idx, column=9, value=_qa_num if _qa_num is not None else "")
             ws_sd.cell(
-                row=row_idx,
-                column=10,
-                value=qa.get("question_quality", "") if qa else "",
+                row=row_idx, column=10, value=_as_text(_qa_field("question_quality"))
             )
             ws_sd.cell(
-                row=row_idx,
-                column=11,
-                value=qa.get("answer_accuracy", "") if qa else "",
+                row=row_idx, column=11, value=_as_text(_qa_field("answer_accuracy"))
             )
+            _hal = _qa_field("hallucination_detected")
             ws_sd.cell(
                 row=row_idx,
                 column=12,
-                value="Yes"
-                if qa and qa.get("hallucination_detected")
-                else ("No" if qa else ""),
+                value="" if _hal is None else ("Yes" if _hal else "No"),
             )
         ws_sd.column_dimensions["A"].width = 20
         ws_sd.column_dimensions["B"].width = 30
@@ -3298,16 +3663,16 @@ def export_daily_audit_excel(result: DailyAuditResult, lang: str = "zh-TW") -> P
             cell.font = header_text_font
             cell.fill = header_fill
         db_row = 2
-        for clause in clauses:
+        for clause in audit_clauses:
             cid = clause.get("clause_id", "")
             did = clause.get("doc_id", "")
-            for rd in clause.get("rounds", []):
-                a = rd.get("analyzer", {})
-                v = rd.get("verifier", {})
+            for rd in _dict_list(clause.get("rounds")):
+                a = rd.get("analyzer") if isinstance(rd.get("analyzer"), dict) else {}
+                v = rd.get("verifier") if isinstance(rd.get("verifier"), dict) else {}
                 ws_debate.cell(row=db_row, column=1, value=cid)
                 ws_debate.cell(row=db_row, column=2, value=did)
                 ws_debate.cell(row=db_row, column=3, value=rd.get("round", 0))
-                a_pos = a.get("position", "")
+                a_pos = a.get("position") or ""
                 if isinstance(a_pos, list):
                     a_pos = "; ".join(str(x) for x in a_pos)
                 ws_debate.cell(row=db_row, column=4, value=str(a_pos)[:1000])
@@ -3316,11 +3681,13 @@ def export_daily_audit_excel(result: DailyAuditResult, lang: str = "zh-TW") -> P
                     column=5,
                     value=str(a.get("confidence", a.get("confidence_score", ""))),
                 )
-                v_assess = v.get("assessment", "")
+                # The verifier writes "overall_assessment" ("assessment" was
+                # never filled, so this column was always empty).
+                v_assess = v.get("overall_assessment") or v.get("assessment") or ""
                 if isinstance(v_assess, list):
                     v_assess = "; ".join(str(x) for x in v_assess)
                 ws_debate.cell(row=db_row, column=6, value=str(v_assess)[:1000])
-                ws_debate.cell(row=db_row, column=7, value=v.get("agreement_level", ""))
+                ws_debate.cell(row=db_row, column=7, value=_as_text(v.get("agreement_level")))
                 db_row += 1
         ws_debate.column_dimensions["A"].width = 20
         ws_debate.column_dimensions["B"].width = 20
@@ -3489,9 +3856,9 @@ def export_meta_review_word(result: MetaReviewResult, lang: str = "zh-TW") -> Pa
         for dr in result.daily_results:
             row = table.add_row().cells
             row[0].text = str(dr.get("audit_date", ""))
-            row[1].text = f"{dr.get('dim_a_score', 0):.0f}"
-            row[2].text = f"{dr.get('dim_b_score', 0):.0f}"
-            row[3].text = f"{dr.get('overall_score', 0):.0f}"
+            row[1].text = f"{_coerce_score(dr.get('dim_a_score')) or 0:.0f}"
+            row[2].text = f"{_coerce_score(dr.get('dim_b_score')) or 0:.0f}"
+            row[3].text = f"{_coerce_score(dr.get('overall_score')) or 0:.0f}"
             row[4].text = "⚠️" if dr.get("deviation_detected") else "✅"
 
     try:
@@ -3674,7 +4041,10 @@ def save_feedback(
     """Create and persist a new feedback record."""
     _ensure_feedback_dir()
     ts = datetime.now().isoformat()
-    fb_id = f"fb_{int(time.time())}_{audit_type}"
+    # The short random suffix keeps two feedbacks saved within the same
+    # second from sharing an id (the second used to overwrite the first);
+    # the "fb_<epoch>_<type>" prefix keeps ids sortable and safe-id shaped.
+    fb_id = f"fb_{int(time.time())}_{audit_type}_{uuid.uuid4().hex[:8]}"
     fb = AuditFeedback(
         feedback_id=fb_id,
         audit_type=audit_type,

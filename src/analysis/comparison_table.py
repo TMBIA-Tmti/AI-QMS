@@ -29,10 +29,11 @@ from src.analysis.question_generator import get_audit_question_hybrid
 from src.chainlit_app.lang_config import lang_key as _lang_key
 from src.analysis.risk_matrix import (
     VERDICT_DISPLAY,
+    VERDICT_BASIS_DISPLAY,
     RISK_LEVEL_DISPLAY,
-    determine_gap_severity,
-    assess_risk,
-    risk_to_verdict,
+    Verdict,
+    evaluate_evidence,
+    verdict_to_risk,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ComparisonTable",
     "build_initial_rows",
+    "count_verdicts",
 ]
 
 # Default storage directory
@@ -428,7 +430,7 @@ class ComparisonTable:
                 found_clauses.add(tag_clause.group(1))
 
         # ---- Strategy 4: Scan document body for clause references ----
-        # Look for patterns like "ISO 13485 Clause 7.5" or "條款 7.5"
+        # Look for patterns like "ISO 13485 Clause 7.5.1" or "條款 7.5.1"
         # in the first ~3000 chars of the document body.
         if doc_body:
             body_preview = doc_body[:3000]
@@ -576,7 +578,11 @@ class ComparisonTable:
         """
         # Build clause reference for prompt
         clause_ref_lines = []
-        for cid in sorted(all_clause_ids, key=lambda x: [int(n) for n in x.split(".")]):
+        # clause_sort_key tolerates non-numeric parts ("Annex_IX_1.2"); int()
+        # raised here, outside the try below, despite "may be empty if LLM fails".
+        from src.analysis.clause_numbering import clause_sort_key
+
+        for cid in sorted(all_clause_ids, key=clause_sort_key):
             info = checklist.get(cid, {})
             clause_ref_lines.append(f"  {cid}: {info.get('title', '')}")
         clause_ref_text = "\n".join(clause_ref_lines)
@@ -679,28 +685,43 @@ class ComparisonTable:
     # ── Statistics ──
 
     def summary(self) -> dict:
-        """Generate a summary of the comparison table."""
+        """Generate a summary of the comparison table.
+
+        ``verdict_distribution`` keeps its old shape (only verdicts that occur,
+        now in ``Verdict.ALL`` order).  The explicit tallies of
+        ``count_verdicts`` are added: ``verdict_counts`` (all five verdicts,
+        zeros included), ``verdict_pending``, ``assessed_rows``,
+        ``unassessed_rows``, ``findings`` and ``compliance_rate`` — computed
+        over ASSESSED rows only; "insufficient data" / "not applicable" are
+        neither findings nor compliance.
+        """
         all_rows = self._state.get_all_rows()
         total = len(all_rows)
 
-        verdict_counts: dict[str, int] = {}
         risk_counts: dict[str, int] = {}
         doc_counts: dict[str, int] = {}
         flagged_count = 0
 
         for r in all_rows:
-            if r.verdict:
-                verdict_counts[r.verdict] = verdict_counts.get(r.verdict, 0) + 1
             if r.risk_level:
                 risk_counts[r.risk_level] = risk_counts.get(r.risk_level, 0) + 1
             doc_counts[r.doc_id] = doc_counts.get(r.doc_id, 0) + 1
             if r.flagged_for_ra:
                 flagged_count += 1
 
+        tally = count_verdicts(all_rows)
+
         return {
             "total_rows": total,
             "documents_analyzed": len(doc_counts),
-            "verdict_distribution": verdict_counts,
+            "verdict_distribution": tally["distribution"],
+            "verdict_counts": tally["counts"],
+            "verdict_pending": tally["pending"],
+            "assessed_rows": tally["assessed"],
+            "unassessed_rows": tally["unassessed"],
+            "findings": tally["findings"],
+            "compliance_rate": tally["compliance_rate"],
+            "compliance_rate_basis": "assessed_rows",
             "risk_distribution": risk_counts,
             "flagged_for_ra": flagged_count,
             "rows_per_document": doc_counts,
@@ -747,11 +768,23 @@ class ComparisonTable:
             row.gap_severity = None
             row.risk_level = None
             row.verdict = None
+            row.verdict_basis = None
+            row.rule_verdict = None
+            row.applicability = None  # produced by the gap scan
             row.verification_rounds = []
             row.verification_agreed = None
             row.flagged_for_ra = False
+            row.debate_verdict = None
             row.remediation_suggestion = None
             row.remediation_regulation_cite = None
+            # ``doc_content_status`` is deliberately KEPT: it is a property of
+            # the document set by the Phase 0 data-quality gate, and Phase 0 is
+            # not re-run for a single row (AnalysisPipeline._execute_row_phase
+            # only advances past it; a resumed run skips it globally).
+        if phase_idx <= PHASE_ORDER.index(Phase.RISK_ASSESSMENT):
+            row.rule_verdict = None  # Phase 3 recomputes it
+        if phase_idx <= PHASE_ORDER.index(Phase.VERIFICATION):
+            row.debate_verdict = None  # the debate runs again
 
         row.updated_at = time.time()
         self._state.update_row(row)
@@ -769,15 +802,24 @@ class ComparisonTable:
     ) -> Optional[RowState]:
         """RA manually overrides a row's verdict.
 
-        Risk auto-recalculates based on the new verdict (table lookup, no LLM).
-        Previous values are saved in version_history.
+        Risk auto-recalculates based on the new verdict (table lookup, no LLM)
+        via ``risk_matrix.verdict_to_risk``, so the pair stays consistent: the
+        "cannot judge" verdicts (insufficient_data / not_applicable) carry no
+        risk level.  Previous values are saved in version_history.
 
         Args:
             row_id: Row to modify
-            new_verdict: New verdict (from Verdict class)
+            new_verdict: New verdict — one of ``Verdict.ALL`` (five values)
             reason: Why the RA is overriding
             user_id: Who made the change
+
+        Raises:
+            ValueError: If ``new_verdict`` is not one of ``Verdict.ALL``.
         """
+        if new_verdict not in Verdict.ALL:
+            raise ValueError(
+                f"Invalid verdict: {new_verdict!r}. Must be one of {Verdict.ALL}"
+            )
         row = self._state.get_row(row_id)
         if row is None:
             return None
@@ -789,6 +831,7 @@ class ComparisonTable:
                 "previous_verdict": row.verdict,
                 "previous_risk_level": row.risk_level,
                 "previous_gap_severity": row.gap_severity,
+                "previous_verdict_basis": row.verdict_basis,
                 "new_verdict": new_verdict,
                 "reason": reason,
                 "by": user_id,
@@ -804,6 +847,7 @@ class ComparisonTable:
             "at": time.time(),
         }
         row.verdict = new_verdict
+        row.risk_level = verdict_to_risk(new_verdict, row.audit_impact)
         row.updated_at = time.time()
 
         self._state.update_row(row)
@@ -838,9 +882,13 @@ class ComparisonTable:
     def restore_llm_original(
         self, row_id: str, user_id: str = "ra_user"
     ) -> Optional[RowState]:
-        """Restore the LLM's original verdict (undo RA override).
+        """Restore the rule engine's verdict (undo RA override / debate write-back).
 
-        All versions are preserved in version_history.
+        Goes back to the verdict before the FIRST change recorded in
+        version_history — an RA override (``override_verdict``) or an agreed
+        cross-examination write-back (``debate_writeback``) — i.e. the rule
+        verdict (``row.rule_verdict`` when set).  All versions are preserved
+        in version_history.
 
         Args:
             row_id: Row to restore
@@ -850,35 +898,84 @@ class ComparisonTable:
         if row is None:
             return None
 
-        if row.ra_override is None:
+        first_change = next(
+            (
+                e
+                for e in row.version_history
+                if e.get("action") in ("override_verdict", "debate_writeback")
+            ),
+            None,
+        )
+        if first_change is None:
             return row  # Nothing to restore
 
-        # Find the original LLM verdict from version history
-        original_verdict = None
-        for entry in row.version_history:
-            if entry.get("action") == "override_verdict":
-                original_verdict = entry.get("previous_verdict")
-                break
-
-        if original_verdict is None:
+        target = row.rule_verdict or first_change.get("previous_verdict")
+        if target is None:
             return row
+        if row.ra_override is None and row.verdict == target:
+            return row  # already the rule verdict
+
+        if first_change.get("previous_verdict") == target:
+            # Restore the risk level / gap severity / basis recorded with it,
+            # so the restored row is internally consistent.
+            risk_level = first_change.get("previous_risk_level")
+            gap_severity = first_change.get("previous_gap_severity", row.gap_severity)
+            basis = first_change.get("previous_verdict_basis", row.verdict_basis)
+        else:
+            # Phase 3 ran again after the first change (re-run / evidence
+            # edit): the stored rule verdict is current — recompute its values.
+            ev = self._evaluate_row_evidence(row, row.evidence_items)
+            if ev["verdict"] == target:
+                risk_level, gap_severity, basis = (
+                    ev["risk_level"], ev["gap_severity"], ev["verdict_basis"]
+                )
+            else:
+                risk_level = verdict_to_risk(target, row.audit_impact)
+                gap_severity, basis = row.gap_severity, row.verdict_basis
 
         row.version_history.append(
             {
                 "action": "restore_original",
+                "restored_from": first_change.get("action"),
                 "overridden_verdict": row.verdict,
-                "restored_verdict": original_verdict,
+                "overridden_risk_level": row.risk_level,
+                "overridden_verdict_basis": row.verdict_basis,
+                "restored_verdict": target,
+                "restored_risk_level": risk_level,
+                "restored_verdict_basis": basis,
                 "by": user_id,
                 "at": time.time(),
             }
         )
 
-        row.verdict = original_verdict
+        row.verdict = target
+        row.risk_level = risk_level
+        row.gap_severity = gap_severity
+        row.verdict_basis = basis
         row.ra_override = None
+        if isinstance(row.debate_verdict, dict) and row.debate_verdict.get("applied"):
+            # The write-back is no longer in effect.
+            row.debate_verdict = dict(row.debate_verdict, applied=False, reverted=True)
         row.updated_at = time.time()
 
         self._state.update_row(row)
         return row
+
+    @staticmethod
+    def _evaluate_row_evidence(row: RowState, evidence_items: list) -> dict:
+        """Run THE evidence → verdict algorithm (``risk_matrix.evaluate_evidence``)
+        with the row's document-level context.
+
+        The pipeline's Phase 3 calls the same function with the same arguments,
+        so a manual recalculation on the report page can never disagree with
+        the pipeline for the same evidence.
+        """
+        return evaluate_evidence(
+            evidence_items,
+            row.audit_impact,
+            doc_content_status=row.doc_content_status,
+            applicability=row.applicability,
+        )
 
     def preview_evidence_recalc(
         self, row_id: str, evidence_items: list[dict]
@@ -886,75 +983,41 @@ class ComparisonTable:
         """Preview risk recalculation with modified evidence WITHOUT saving.
 
         Returns a dict with the recalculated gap_severity, risk_level, verdict,
-        and evidence_stats so the UI can show a before/after comparison.
+        verdict_basis and evidence_stats so the UI can show a before/after
+        comparison.  ``original`` holds the row's stored values (which may
+        include an RA override or a debate write-back); its ``evidence_stats``
+        are counted with the same rules as ``proposed``.
         """
         row = self._state.get_row(row_id)
         if row is None:
             return None
 
-        # Count evidence stats from the proposed items
-        total = len(evidence_items)
-        found_count = sum(1 for e in evidence_items if e.get("found", False))
-        has_inadequate = any(
-            e.get("found", False) and e.get("is_inadequate", False)
-            for e in evidence_items
-        )
-        has_outdated = any(
-            e.get("found", False) and e.get("is_outdated", False)
-            for e in evidence_items
-        )
-        missing = total - found_count
-
-        # Recalculate using the risk matrix (rule engine)
-        new_gap_severity = determine_gap_severity(
-            expected_count=total,
-            found_count=found_count,
-            has_inadequate=has_inadequate,
-            has_outdated=has_outdated,
-        )
-        new_risk_level = assess_risk(row.audit_impact, new_gap_severity)
-        new_verdict = risk_to_verdict(new_risk_level)
+        proposed = self._evaluate_row_evidence(row, evidence_items)
+        original_stats = self._evaluate_row_evidence(row, row.evidence_items)[
+            "evidence_stats"
+        ]
 
         return {
             "original": {
                 "gap_severity": row.gap_severity,
                 "risk_level": row.risk_level,
                 "verdict": row.verdict,
-                "evidence_stats": {
-                    "total": len(row.evidence_items),
-                    "found": sum(
-                        1 for e in row.evidence_items if e.get("found", False)
-                    ),
-                    "inadequate": sum(
-                        1 for e in row.evidence_items if e.get("is_inadequate", False)
-                    ),
-                    "outdated": sum(
-                        1 for e in row.evidence_items if e.get("is_outdated", False)
-                    ),
-                    "missing": len(row.evidence_items)
-                    - sum(1 for e in row.evidence_items if e.get("found", False)),
-                },
+                "verdict_basis": row.verdict_basis,
+                "evidence_stats": dict(original_stats),
             },
             "proposed": {
-                "gap_severity": new_gap_severity,
-                "risk_level": new_risk_level,
-                "verdict": new_verdict,
-                "evidence_stats": {
-                    "total": total,
-                    "found": found_count,
-                    "inadequate": sum(
-                        1 for e in evidence_items if e.get("is_inadequate", False)
-                    ),
-                    "outdated": sum(
-                        1 for e in evidence_items if e.get("is_outdated", False)
-                    ),
-                    "missing": missing,
-                },
+                "gap_severity": proposed["gap_severity"],
+                "risk_level": proposed["risk_level"],
+                "verdict": proposed["verdict"],
+                "verdict_basis": proposed["verdict_basis"],
+                "capped": proposed["capped"],
+                "evidence_stats": dict(proposed["evidence_stats"]),
             },
             "changed": (
-                new_gap_severity != row.gap_severity
-                or new_risk_level != row.risk_level
-                or new_verdict != row.verdict
+                proposed["gap_severity"] != row.gap_severity
+                or proposed["risk_level"] != row.risk_level
+                or proposed["verdict"] != row.verdict
+                or proposed["verdict_basis"] != row.verdict_basis
             ),
         }
 
@@ -963,7 +1026,10 @@ class ComparisonTable:
     ) -> Optional[RowState]:
         """Update evidence items and recalculate risk using the rule engine.
 
-        Saves the change to version_history for audit trail.
+        Saves the change to version_history for audit trail.  As before, an
+        existing ``ra_override`` record, ``debate_verdict`` record and the
+        version history are left in place (only the stored verdict fields are
+        recalculated), so restoring / auditing still works afterwards.
         """
         row = self._state.get_row(row_id)
         if row is None:
@@ -974,30 +1040,18 @@ class ComparisonTable:
         prev_gap = row.gap_severity
         prev_risk = row.risk_level
         prev_verdict = row.verdict
+        prev_basis = row.verdict_basis
 
         # Update evidence items
         row.evidence_items = evidence_items
 
-        # Recalculate risk using the rule engine
-        total = len(evidence_items)
-        found_count = sum(1 for e in evidence_items if e.get("found", False))
-        has_inadequate = any(
-            e.get("found", False) and e.get("is_inadequate", False)
-            for e in evidence_items
-        )
-        has_outdated = any(
-            e.get("found", False) and e.get("is_outdated", False)
-            for e in evidence_items
-        )
-
-        row.gap_severity = determine_gap_severity(
-            expected_count=total,
-            found_count=found_count,
-            has_inadequate=has_inadequate,
-            has_outdated=has_outdated,
-        )
-        row.risk_level = assess_risk(row.audit_impact, row.gap_severity)
-        row.verdict = risk_to_verdict(row.risk_level)
+        # Recalculate with the shared algorithm (same as pipeline Phase 3)
+        result = self._evaluate_row_evidence(row, evidence_items)
+        row.gap_severity = result["gap_severity"]
+        row.risk_level = result["risk_level"]
+        row.verdict = result["verdict"]
+        row.verdict_basis = result["verdict_basis"]
+        row.rule_verdict = result["verdict"]
 
         # Record in version_history
         row.version_history.append(
@@ -1011,6 +1065,8 @@ class ComparisonTable:
                 "new_risk_level": row.risk_level,
                 "previous_verdict": prev_verdict,
                 "new_verdict": row.verdict,
+                "previous_verdict_basis": prev_basis,
+                "new_verdict_basis": row.verdict_basis,
                 "by": user_id,
                 "at": time.time(),
             }
@@ -1072,6 +1128,7 @@ class ComparisonTable:
         for r in self._state.get_all_rows():
             verdict_disp = VERDICT_DISPLAY.get(r.verdict or "", {})
             risk_disp = RISK_LEVEL_DISPLAY.get(r.risk_level or "", {})
+            basis_disp = VERDICT_BASIS_DISPLAY.get(r.verdict_basis or "", {})
 
             # Count evidence found/total
             evidence_found = sum(1 for e in r.evidence_items if e.get("found", False))
@@ -1114,6 +1171,20 @@ class ComparisonTable:
                     "verdict": r.verdict,
                     "verdict_icon": verdict_disp.get("icon", ""),
                     "verdict_label": verdict_disp.get(f"label_{_lk}", verdict_disp.get("label_zh", "")),
+                    # Why the row got its verdict + the inputs behind the two
+                    # "cannot judge" verdicts (contract with the report UI).
+                    "verdict_basis": r.verdict_basis,
+                    "verdict_basis_label": basis_disp.get(
+                        f"label_{_lk}", basis_disp.get("label_zh", "")
+                    ),
+                    "rule_verdict": r.rule_verdict,
+                    "doc_content_status": r.doc_content_status,
+                    "applicability": r.applicability,
+                    "debate_verdict": r.debate_verdict,
+                    # Clause numbering the row's clause_id uses (None = a row
+                    # stored before the 2016 renumbering) — see
+                    # clause_numbering.checklist_key_for.
+                    "checklist_numbering": getattr(r, "checklist_numbering", None),
                     "remediation": _coerce_str(r.remediation_suggestion) or _extract_p4_field(r, "summary"),
                     "remediation_suggestion": _coerce_str(r.remediation_suggestion) or _extract_p4_field(r, "summary"),
                     "remediation_regulation_cite": _coerce_str(r.remediation_regulation_cite) or _extract_p4_field(r, "regulation_citation"),
@@ -1150,6 +1221,60 @@ class ComparisonTable:
             return result if result else [(999, 0, "")]
         rows.sort(key=_clause_sort_key)
         return rows
+
+
+def count_verdicts(rows) -> dict:
+    """Tally row verdicts explicitly over the five ``Verdict.ALL`` values.
+
+    Accepts ``RowState`` objects or row dicts.  Never raises on an unknown
+    verdict (it is kept under ``other``) and never drops a row: every row is
+    in exactly one of ``counts`` / ``other`` / ``pending``.
+
+    Returns a dict with:
+      * ``counts``       — {verdict: n} for all five verdicts, zeros included;
+      * ``distribution`` — like ``counts`` but only non-zero entries (in
+        ``Verdict.ALL`` order, then unknown verdicts) — the historical
+        ``verdict_distribution`` shape;
+      * ``other``        — unknown verdict strings;
+      * ``pending``      — rows without a verdict yet;
+      * ``assessed``     — full + partial + non-compliance;
+      * ``unassessed``   — insufficient data + not applicable (never counted
+        as findings nor as compliance);
+      * ``findings``     — partial + non-compliance;
+      * ``compliance_rate`` — full / assessed × 100 (one decimal), ``None``
+        when no row was assessed.  Computed over ASSESSED rows only.
+    """
+    counts: dict[str, int] = {v: 0 for v in Verdict.ALL}
+    other: dict[str, int] = {}
+    pending = 0
+    for r in rows or []:
+        v = r.get("verdict") if isinstance(r, dict) else getattr(r, "verdict", None)
+        if not v:
+            pending += 1
+        elif v in counts:
+            counts[v] += 1
+        else:
+            other[v] = other.get(v, 0) + 1
+
+    assessed = sum(counts[v] for v in Verdict.ASSESSED)
+    unassessed = sum(counts[v] for v in Verdict.UNASSESSED)
+    findings = counts[Verdict.PARTIAL_COMPLIANCE] + counts[Verdict.NON_COMPLIANCE]
+    distribution = {v: n for v, n in counts.items() if n}
+    distribution.update(other)
+    return {
+        "counts": counts,
+        "distribution": distribution,
+        "other": other,
+        "pending": pending,
+        "assessed": assessed,
+        "unassessed": unassessed,
+        "findings": findings,
+        "compliance_rate": (
+            round(counts[Verdict.FULL_COMPLIANCE] / assessed * 100, 1)
+            if assessed
+            else None
+        ),
+    }
 
 
 def _coerce_str(value) -> str:

@@ -76,7 +76,8 @@ _CRED_LABELS = {
 def _credibility_score(url: str) -> int:
     """來源可信度分數：100=最高權威，35=代表性民間機構，20=一般網頁，-1=排除。"""
     try:
-        host = urlparse(url).netloc.lower().lstrip("www.")
+        # removeprefix: lstrip("www.") would strip a character set ("w3.org" -> "3.org").
+        host = urlparse(url).netloc.lower().removeprefix("www.")
     except Exception:
         return 20
     for e in _CRED_EXCL:

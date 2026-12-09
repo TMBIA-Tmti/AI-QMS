@@ -153,6 +153,28 @@ def _build_clause_keywords(clause_id: str, clause_info: dict) -> list[str]:
     return unique
 
 
+_CLAUSE_NUMBER_RE = re.compile(r"\d+(?:\.\d+)+")
+
+
+def _keyword_in_text(keyword: str, text_lower: str) -> bool:
+    """Whether ``keyword`` occurs in ``text_lower`` (already lower-cased).
+
+    A clause number has to match as a whole number.  As a plain substring
+    "7.3.1" was "found" in every section that mentions 7.3.10, "8.2.4" in
+    "8.2.4.1" and "4.1" in "14.1" — since the checklist was renumbered to the
+    real ISO 13485:2016 ids (7.3.1 … 7.3.10) that hit ten clauses at once.
+    Words and phrases are still matched as substrings (Chinese has no word
+    boundaries).
+    """
+    kw = keyword.lower()
+    if _CLAUSE_NUMBER_RE.fullmatch(kw):
+        # not inside a longer number: no digit / "digit." before it,
+        # no digit / ".digit" after it
+        pattern = r"(?<!\d)(?<!\d\.)" + re.escape(kw) + r"(?!\.?\d)"
+        return re.search(pattern, text_lower) is not None
+    return kw in text_lower
+
+
 def _score_section_relevance(
     section: dict,
     keywords: list[str],
@@ -164,16 +186,8 @@ def _score_section_relevance(
     if not keywords:
         return 0.0
 
-    text_lower = section["text"].lower()
-    matches = 0
-
-    for kw in keywords:
-        # Case-insensitive search
-        if kw.lower() in text_lower:
-            matches += 1
-
-    if not keywords:
-        return 0.0
+    text_lower = str(section.get("text") or "").lower()
+    matches = sum(1 for kw in keywords if _keyword_in_text(kw, text_lower))
 
     return min(1.0, matches / max(len(keywords) * 0.3, 1))
 
@@ -231,6 +245,9 @@ def run_reference_mapping(state: PipelineState) -> dict:
                     doc_cache[row.doc_id] = ""
 
             content = doc_cache[row.doc_id]
+            if not isinstance(content, str):  # a store that returned None / bytes
+                content = "" if content is None else str(content)
+                doc_cache[row.doc_id] = content
 
             # Extract sections (cached)
             if row.doc_id not in section_cache:
@@ -286,9 +303,12 @@ def run_reference_mapping(state: PipelineState) -> dict:
         phase_result.completed_at = time.time()
         row.set_phase_result(Phase.REFERENCE_MAPPING, phase_result)
 
-        # Advance to next phase
-        if phase_result.status == PhaseStatus.COMPLETED.value:
-            row.advance_to_next_phase()
+        # Advance to the next phase — also when the mapping failed.  The
+        # candidate sections are only hints for the Phase 1 search (which reads
+        # the whole document itself); a row left behind here was never scanned
+        # at all, because the run's phase pointer moves on regardless.  The
+        # FAILED result stays on the row.
+        row.advance_to_next_phase()
 
         state.update_row(row)
 

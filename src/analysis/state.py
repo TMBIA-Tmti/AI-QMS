@@ -14,12 +14,23 @@ All structures are JSON-serializable for persistence and crash recovery.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
+
+from src.analysis.clause_numbering import CHECKLIST_NUMBERING_VERSION
+
+# Guards read-modify-write cycles on ``PipelineState.llm_budget`` (see
+# ``PipelineState.edit_budget``).  Module-level because a lock cannot be a
+# dataclass field of a state that is serialised with asdict().  Re-entrant only
+# so that an accidental nested edit cannot deadlock — do not nest edits on
+# purpose: the outer block writes last and would overwrite the inner change.
+_BUDGET_LOCK = threading.RLock()
 
 
 __all__ = [
@@ -157,6 +168,11 @@ class EvidenceItem:
     is_inadequate: bool = False  # Content exists but doesn't cover the requirement
     is_outdated: bool = False  # Document version is outdated
     llm_reasoning: Optional[str] = None  # LLM's explanation (for transparency)
+    # None = the model actually assessed this item.  "not_analyzed" /
+    # "analysis_failed" (risk_matrix.EvidenceStatus) mark filler items created
+    # by code because the model never judged them — they are NOT "missing
+    # evidence" and must not turn the row into "non-compliance".
+    analysis_status: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -201,7 +217,9 @@ class PhaseResult:
 
     @classmethod
     def from_dict(cls, data: dict) -> "PhaseResult":
-        data.pop("duration_seconds", None)
+        # ``duration_seconds`` is a derived property, not a field — it is simply
+        # filtered out below.  (It used to be pop()ed from ``data``, which
+        # silently deleted it from the stored row every time a result was read.)
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 
@@ -215,7 +233,7 @@ class RowState:
 
     # Identity
     row_id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
-    clause_id: str = ""  # e.g. "4.2.3"
+    clause_id: str = ""  # e.g. "4.2.3" — see ``checklist_numbering`` below
     standard: str = ""  # e.g. "ISO_13485"
     doc_id: str = ""  # e.g. "QP-001"
     doc_title: str = ""
@@ -245,11 +263,46 @@ class RowState:
     gap_severity: Optional[str] = None
     risk_level: Optional[str] = None
     verdict: Optional[str] = None
+    # Why the row got its verdict (risk_matrix.VerdictBasis): "rule_engine",
+    # "not_analyzed", "analysis_failed", "no_content", "conversion_loss",
+    # "blank_template", "no_evidence_items", "not_applicable",
+    # "debate_writeback".  Lets the report explain a "資料不足 / 不適用" verdict.
+    verdict_basis: Optional[str] = None
+    # The rule engine's own verdict.  Kept so the original is never lost when
+    # the cross-examination write-back (opt-in) changes ``verdict``.
+    rule_verdict: Optional[str] = None
+    # Document-level content condition from the data-quality gate
+    # ("no_content" | "conversion_loss" | "blank_template"); None = normal.
+    doc_content_status: Optional[str] = None
+    # Clause applicability reported by the gap scan:
+    # {"applicable": bool, "reason": str, "quote": str, "verified": bool}.
+    # Only a verified "not applicable" (the quoted exclusion statement was
+    # located in the document text by code) can produce a "不適用" verdict.
+    applicability: Optional[dict] = None
 
     # Cross-examination (Phase 5)
     verification_rounds: list[dict] = field(default_factory=list)
-    verification_agreed: Optional[bool] = None  # None = not yet verified
-    flagged_for_ra: bool = False  # True if 3 rounds and still disagreeing
+    # True  = the last round ended in agreement (the Verifier answered "agree"
+    #         AND both sides proposed the same verdict);
+    # False = no agreement after the last round, or the row was skipped
+    #         because the LLM budget ran out;
+    # None  = not debated (not yet, or the row needs no debate), or the debate
+    #         itself failed (LLM error) — see ``debate_verdict["gate"]``.
+    verification_agreed: Optional[bool] = None
+    # True when a person has to look at the row: the two sides did not agree,
+    # or they agreed on a verdict different from the current one that was NOT
+    # written back (write-back disabled, a guard refused it, or it failed).
+    # False when the agreed verdict equals the current one or was applied.
+    flagged_for_ra: bool = False
+    # Outcome of the debate's verdict proposals, set for every debated row:
+    # {"analyzer": str, "verifier": str, "agreed": bool, "proposed": str,
+    #  "applied": bool, "gate": str (a debate_guards.GATE_* code),
+    #  "rule_verdict": str (the verdict before the debate),
+    #  "unverified_documents": [...], "covered_by_documents": [...],
+    #  "rounds": int}
+    # plus "error" when gate == "debate_failed" and "apply_error" when the
+    # write-back was refused.
+    debate_verdict: Optional[dict] = None
 
     # Third-party QA audit of cross-examination (Phase 5 Step 2)
     # Populated after Analyzer/Verifier debate completes.
@@ -268,6 +321,16 @@ class RowState:
     # Timestamps
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+
+    # Numbering scheme ``clause_id`` is written in.  A row created now gets the
+    # current version; a row loaded from a file that has no such field was
+    # written with the pre-2026-12 checklist ids (see ``from_dict``).  Lookups
+    # that join a stored row with the checklist must go through
+    # ``clause_numbering.checklist_key_for(clause_id, checklist_numbering)``.
+    # (Declared last so positional construction of the older fields still works.)
+    checklist_numbering: Optional[str] = field(
+        default_factory=lambda: CHECKLIST_NUMBERING_VERSION
+    )
 
     def set_phase_result(self, phase: Phase, result: PhaseResult) -> None:
         """Store a phase result. Call advance_to_next_phase() separately to move to the next phase."""
@@ -303,31 +366,65 @@ class RowState:
 
     @classmethod
     def from_dict(cls, data: dict) -> "RowState":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        kwargs = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        # No stamp in the stored row = it predates the renumbering.  Without
+        # this the dataclass default would silently relabel old rows as current.
+        kwargs.setdefault("checklist_numbering", None)
+        return cls(**kwargs)
 
 
 @dataclass
 class LLMBudget:
-    """Tracks LLM token usage against a configurable upper limit."""
+    """Tracks LLM token usage and wall-clock time against configurable limits.
+
+    The budget lives in ``PipelineState.llm_budget`` as a plain dict; every
+    ``state.get_budget()`` builds a fresh object from it.  The timer therefore
+    has to be part of the stored dict: before 2026-12 ``start_time`` was not
+    serialised, so each ``get_budget()`` restarted the clock and the time limit
+    could never trigger (and ``state.get_budget().start_timer()`` did nothing).
+
+    Time is only counted while the timer is running — between ``start_timer()``
+    and ``stop_timer()`` — so a run that is paused, finished or merely opened
+    in the report page later is not reported as "time exceeded".
+    """
 
     max_total_tokens: int = 500_000  # Default upper limit
-    max_time_seconds: int = 600  # Default 10 minute time limit
+    max_time_seconds: int = 600  # Default 10 minute time limit (<= 0: no limit)
     prompt_tokens_used: int = 0
     completion_tokens_used: int = 0
     calls_made: int = 0
-    start_time: float = 0.0  # Set when pipeline starts
+    start_time: float = 0.0  # When the current timing window started
+    timer_active: bool = False  # True between start_timer() and stop_timer()
+    elapsed_seconds: float = 0.0  # Time used by earlier, closed timing windows
 
     def __post_init__(self):
-        import time
-
         if self.start_time == 0.0:
             self.start_time = time.time()
 
-    def start_timer(self):
-        """Reset the start time for time-based budget tracking."""
-        import time
+    def start_timer(self) -> None:
+        """Open a new timing window (pipeline start or resume).
 
+        Each (re)start gets the full ``max_time_seconds`` again; the time spent
+        in earlier windows is kept in ``elapsed_seconds`` for reporting only.
+        The caller must store the budget back (``state.update_budget(budget)``).
+        """
+        if self.timer_active:
+            self.elapsed_seconds += max(0.0, time.time() - self.start_time)
         self.start_time = time.time()
+        self.timer_active = True
+
+    def stop_timer(self) -> None:
+        """Close the timing window (pipeline paused, finished, failed or cancelled)."""
+        if self.timer_active:
+            self.elapsed_seconds += max(0.0, time.time() - self.start_time)
+        self.timer_active = False
+
+    @property
+    def window_elapsed_seconds(self) -> float:
+        """Seconds used in the current timing window (0 when the timer is stopped)."""
+        if not self.timer_active:
+            return 0.0
+        return max(0.0, time.time() - self.start_time)
 
     @property
     def total_tokens_used(self) -> int:
@@ -340,23 +437,25 @@ class LLMBudget:
     @property
     def remaining_seconds(self) -> float:
         """Seconds left in the time budget. Returns float('inf') if no limit."""
-        import time as _t
         if self.max_time_seconds <= 0:
             return float("inf")
-        elapsed = _t.time() - self.start_time if self.start_time > 0 else 0.0
-        return max(0.0, self.max_time_seconds - elapsed)
+        return max(0.0, self.max_time_seconds - self.window_elapsed_seconds)
+
+    @property
+    def time_exceeded(self) -> bool:
+        return (
+            self.timer_active
+            and self.max_time_seconds > 0
+            and self.window_elapsed_seconds >= self.max_time_seconds
+        )
+
+    @property
+    def tokens_exceeded(self) -> bool:
+        return self.total_tokens_used >= self.max_total_tokens
 
     @property
     def exceeded(self) -> bool:
-        import time
-
-        token_exceeded = self.total_tokens_used >= self.max_total_tokens
-        time_exceeded = (
-            (time.time() - self.start_time) >= self.max_time_seconds
-            if self.start_time > 0
-            else False
-        )
-        return token_exceeded or time_exceeded
+        return self.tokens_exceeded or self.time_exceeded
 
     @property
     def usage_percent(self) -> float:
@@ -364,10 +463,11 @@ class LLMBudget:
             return 100.0
         return round((self.total_tokens_used / self.max_total_tokens) * 100, 1)
 
-    def record_usage(self, usage: dict) -> None:
+    def record_usage(self, usage: Optional[dict]) -> None:
         """Record LLM usage from a completion response."""
-        self.prompt_tokens_used += usage.get("prompt_tokens", 0)
-        self.completion_tokens_used += usage.get("completion_tokens", 0)
+        usage = usage or {}
+        self.prompt_tokens_used += int(usage.get("prompt_tokens") or 0)
+        self.completion_tokens_used += int(usage.get("completion_tokens") or 0)
         self.calls_made += 1
 
     def to_dict(self) -> dict:
@@ -381,16 +481,40 @@ class LLMBudget:
             "exceeded": self.exceeded,
             "usage_percent": self.usage_percent,
             "calls_made": self.calls_made,
+            # Timer state — must round-trip, see the class docstring.
+            "start_time": self.start_time,
+            "timer_active": self.timer_active,
+            "closed_seconds": round(self.elapsed_seconds, 3),  # closed windows only
+            # For display: closed windows + the open one, as of this snapshot.
+            "elapsed_seconds": round(self.elapsed_seconds + self.window_elapsed_seconds, 3),
+            "time_exceeded": self.time_exceeded,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "LLMBudget":
+        data = data or {}
+        timer_active = bool(data.get("timer_active", False))
+        try:
+            start_time = float(data.get("start_time") or 0.0)
+        except (TypeError, ValueError):
+            start_time = 0.0
+        try:
+            # "elapsed_seconds" in the dict is a display snapshot (it includes
+            # the open window as of the save); only "closed_seconds" round-trips.
+            stored_elapsed = max(0.0, float(data.get("closed_seconds") or 0.0))
+        except (TypeError, ValueError):
+            stored_elapsed = 0.0
+        if not (timer_active and start_time > 0):
+            timer_active = False
         return cls(
             max_total_tokens=data.get("max_total_tokens", 500_000),
             max_time_seconds=data.get("max_time_seconds", 600),
             prompt_tokens_used=data.get("prompt_tokens_used", 0),
             completion_tokens_used=data.get("completion_tokens_used", 0),
             calls_made=data.get("calls_made", 0),
+            start_time=start_time,
+            timer_active=timer_active,
+            elapsed_seconds=stored_elapsed,
         )
 
 
@@ -444,6 +568,13 @@ class PipelineState:
 
     # Runtime environment metadata (provider, hardware, max_workers) — populated at pipeline start
     run_metadata: dict = field(default_factory=dict)
+
+    # Numbering scheme of the clause ids in ``rows`` (same rule as
+    # ``RowState.checklist_numbering``): set for a run created now, ``None``
+    # for a stored run that predates the 2026-12 renumbering.
+    checklist_numbering: Optional[str] = field(
+        default_factory=lambda: CHECKLIST_NUMBERING_VERSION
+    )
 
     # Completion
     completed_at: Optional[float] = None
@@ -522,6 +653,32 @@ class PipelineState:
         self.llm_budget = budget.to_dict()
         self.updated_at = time.time()
 
+    @contextmanager
+    def edit_budget(self) -> Iterator[LLMBudget]:
+        """Read-modify-write the budget as one atomic step.
+
+        Documents are analysed in parallel threads.  ``get_budget()`` →
+        change → ``update_budget()`` without a lock lets two threads read the
+        same totals and the later write wipes out the earlier one (lost token
+        usage, so the budget limit is reached late or never)::
+
+            with state.edit_budget() as budget:
+                budget.max_total_tokens = new_limit
+        """
+        with _BUDGET_LOCK:
+            budget = self.get_budget()
+            yield budget
+            self.update_budget(budget)
+
+    def record_llm_usage(self, usage: Optional[dict]) -> LLMBudget:
+        """Atomically add one LLM call's token usage to the run budget.
+
+        Returns the updated budget so the caller can check ``exceeded``.
+        """
+        with self.edit_budget() as budget:
+            budget.record_usage(usage)
+        return budget
+
     # ---- Mode switching ----
 
     def set_mode(self, mode: ExecutionMode) -> None:
@@ -551,10 +708,16 @@ class PipelineState:
 
     @property
     def completed_rows(self) -> int:
+        """Rows that are finished: COMPLETED, or SKIPPED by the data-quality
+        gate (no usable document — they already carry their final verdict and
+        never run another phase).  Counting only COMPLETED kept the progress of
+        any run with an unavailable document below 100 % for ever.  The row's
+        own status stays SKIPPED."""
         return sum(
             1
             for d in self.rows.values()
-            if d.get("overall_status") == PhaseStatus.COMPLETED.value
+            if d.get("overall_status")
+            in (PhaseStatus.COMPLETED.value, PhaseStatus.SKIPPED.value)
         )
 
     @property
@@ -605,7 +768,10 @@ class PipelineState:
 
     @classmethod
     def from_dict(cls, data: dict) -> "PipelineState":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        kwargs = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        # A stored run without the stamp was produced with the legacy ids.
+        kwargs.setdefault("checklist_numbering", None)
+        return cls(**kwargs)
 
     @classmethod
     def from_json(cls, json_str: str) -> "PipelineState":

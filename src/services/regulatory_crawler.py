@@ -1551,16 +1551,16 @@ Article 6 (§4.2.2): The manufacturer shall establish and maintain a quality man
 the scope of the QMS, documented procedures or reference to them, and a description of the
 interaction between the processes of the QMS.
 
-Article 7 (§4.2.3): Document control procedures shall include approval, review, update,
+Article 7 (§4.2.4): Document control procedures shall include approval, review, update,
 identification of changes, availability at point of use, and prevention of unintended use of
 obsolete documents.
 
-Article 8 (§4.2.4): Records shall be controlled. The manufacturer shall establish procedures
+Article 8 (§4.2.5): Records shall be controlled. The manufacturer shall establish procedures
 for identification, storage, protection, retrieval, retention time, and disposition of records.
 Retention period: at least the lifetime of the device but no less than 2 years from product
 release date (Korea-specific retention requirement).
 
-Article 9 (§4.2.5): Technical documentation (Device Master Record equivalent) shall be
+Article 9 (§4.2.3): Technical documentation (Device Master Record equivalent) shall be
 maintained for each device type.
 
 ## Chapter 3 — Management Responsibility (ISO 13485 §5 equivalent)
@@ -1918,8 +1918,8 @@ site identified in the manufacturer's licence.
 ISO 13485:2016:
   (a) Quality policy and quality objectives (§5.3, §5.4.1);
   (b) Quality manual (§4.2.2);
-  (c) Document control procedures (§4.2.3);
-  (d) Record control procedures (§4.2.4);
+  (c) Document control procedures (§4.2.4);
+  (d) Record control procedures (§4.2.5);
   (e) Management review procedures (§5.6);
   (f) Resource management including personnel competence and training (§6.2);
   (g) Risk management integrated with product realization (§7.1);
@@ -1986,14 +1986,14 @@ continually improve its effectiveness in accordance with ISO 13485:2016.
   (a) Quality policy (§5.3) and quality objectives (§5.4.1);
   (b) Quality manual describing QMS scope and process interactions (§4.2.2);
   (c) Documented procedures required by ISO 13485:2016 (§4.2.1);
-  (d) Records required by ISO 13485:2016 (§4.2.4).
+  (d) Records required by ISO 13485:2016 (§4.2.5).
 
 3.3 Document control: The establishment shall establish a documented procedure for
 document control including approval, review, revision, identification, and accessibility
-of documents (§4.2.3). Records shall be legible, identifiable, and retrievable.
+of documents (§4.2.4). Records shall be legible, identifiable, and retrievable.
 
 3.4 Device Master Record: Technical file / Device Master Record shall be established
-and maintained for each device or device family (§4.2.5). Minimum retention: 5 years
+and maintained for each device or device family (§4.2.3). Minimum retention: 5 years
 from date of manufacture, or lifetime of the device, whichever is longer.
 
 ## Section 4 — Management Responsibility (maps to ISO 13485 §5)
@@ -2044,7 +2044,7 @@ shall be defined. Incoming inspection/verification procedures shall be documente
 6.5 Production and service: Manufacturing controls shall include documented procedures,
 work instructions, monitoring and control criteria, and process parameters. Process
 validation required for processes where output cannot be verified by subsequent monitoring
-(§7.5.1, §7.5.6). Traceability of device to raw material lot numbers required (§7.5.3).
+(§7.5.1, §7.5.6). Traceability of device to raw material lot numbers required (§7.5.9.1).
 
 6.6 Sterile devices: Additional requirements for sterility assurance, sterilization
 validation, bioburden testing, and sterilization batch records (§7.5.7).
@@ -2265,7 +2265,7 @@ responsibilities, procedures, processes, and management resources.
   (f) Clinical evaluation in accordance with Annex XIV, including PMCF (§8.2.1 equivalent);
   (g) Product realisation, including planning, design, development, production, and
       service provision (§7.1–§7.5 equivalent);
-  (h) Verification of UDI assignments (§7.5.3 equivalent);
+  (h) Verification of UDI assignments (§7.5.8 equivalent);
   (i) Setup, implementation and maintenance of a post-market surveillance system (§8.2.1);
   (j) Communication with competent authorities, notified bodies, economic operators,
       customers, and other stakeholders (§5.5.3, §7.2.3 equivalent);
@@ -2283,12 +2283,12 @@ Annex IX §2.2 — QMS Assessment Scope: The notified body (or TITCK auditor) sh
 the manufacturer's QMS covering:
   (a) Quality management system documentation;
   (b) Policies, objectives, and commitment of top management (§5.1–§5.3);
-  (c) Document and record control (§4.2.3, §4.2.4);
+  (c) Document and record control (§4.2.4, §4.2.5);
   (d) Human resources, training, and competence management (§6.2);
   (e) Design and development management procedures (§7.3);
   (f) Purchasing controls and incoming inspection (§7.4);
   (g) Production and process controls (§7.5.1, §7.5.6);
-  (h) Traceability including UDI (§7.5.3);
+  (h) Traceability including UDI (§7.5.8, §7.5.9.1);
   (i) Post-market surveillance system and vigilance (§8.2.1, §8.2.2, §8.2.3);
   (j) CAPA procedures and effectiveness verification (§8.5.2, §8.5.3);
   (k) Internal audit programme (§8.2.4);
@@ -2747,9 +2747,9 @@ ISO 13485:2016 as referenced by MOHAP Technical Guidance.
   (a) Quality policy and quality objectives established by top management (§5.3, §5.4.1);
   (b) Quality manual documenting QMS scope and process interactions (§4.2.2);
   (c) Document control: approval, review, update, identification, and withdrawal of obsolete
-      documents (§4.2.3);
+      documents (§4.2.4);
   (d) Record control: identification, storage, protection, retrieval, retention, and
-      disposal of quality records. Retention period minimum 5 years or device lifetime (§4.2.4);
+      disposal of quality records. Retention period minimum 5 years or device lifetime (§4.2.5);
   (e) Design and development controls for all Class II, III devices (§7.3.1–§7.3.10);
   (f) Supplier management: approved supplier list, evaluation criteria, purchasing controls,
       and incoming inspection/verification (§7.4.1–§7.4.3);
@@ -3374,20 +3374,37 @@ def _parse_rss_feed(xml_text: str, agency: str) -> tuple[str, str, list[dict]]:
     items: list[dict] = []
     channel_title = agency
 
+    def _first_found(parent, *paths):
+        """First element found for ``paths``, or None.
+
+        ``parent.find(a) or parent.find(b)`` does not work for XML elements:
+        an element WITHOUT child elements is falsy, so a found ``<title>`` or
+        ``<link href=…/>`` (leaf elements, i.e. nearly all of them) was thrown
+        away and the fallback — usually None — was used instead.  Every
+        namespaced Atom feed therefore came back with empty titles, dates and
+        links.
+        """
+        for path in paths:
+            el = parent.find(path)
+            if el is not None:
+                return el
+        return None
+
     if is_atom:
         # Atom 1.0
-        title_el = root.find(f"{{{ns_atom}}}title") or root.find("title")
+        title_el = _first_found(root, f"{{{ns_atom}}}title", "title")
         if title_el is not None and title_el.text:
             channel_title = title_el.text.strip()
         entry_tag = f"{{{ns_atom}}}entry" if f"{{{ns_atom}}}feed" in root.tag else "entry"
         for entry in root.findall(entry_tag):
-            def _atom_text(tag: str) -> str:
-                el = entry.find(f"{{{ns_atom}}}{tag}") or entry.find(tag)
+            def _atom_text(tag: str, _entry=entry) -> str:
+                el = _first_found(_entry, f"{{{ns_atom}}}{tag}", tag)
                 return (el.text or "").strip() if el is not None else ""
-            link_el = (
-                entry.find(f"{{{ns_atom}}}link[@rel='alternate']")
-                or entry.find(f"{{{ns_atom}}}link")
-                or entry.find("link")
+            link_el = _first_found(
+                entry,
+                f"{{{ns_atom}}}link[@rel='alternate']",
+                f"{{{ns_atom}}}link",
+                "link",
             )
             link = link_el.get("href", "") if link_el is not None else ""
             items.append({
@@ -3398,13 +3415,15 @@ def _parse_rss_feed(xml_text: str, agency: str) -> tuple[str, str, list[dict]]:
             })
     else:
         # RSS 2.0
-        channel = root.find("channel") or root
+        channel = root.find("channel")
+        if channel is None:  # (an Element is falsy when it has no children)
+            channel = root
         title_el = channel.find("title")
         if title_el is not None and title_el.text:
             channel_title = title_el.text.strip()
         for item in channel.findall("item"):
-            def _rss_text(tag: str) -> str:
-                el = item.find(tag)
+            def _rss_text(tag: str, _item=item) -> str:
+                el = _item.find(tag)
                 return (el.text or "").strip() if el is not None else ""
             items.append({
                 "title":       _rss_text("title"),
@@ -3663,7 +3682,9 @@ def _url_credibility_score(url: str) -> int:
         return 0
     try:
         from urllib.parse import urlparse
-        host = urlparse(url).netloc.lower().lstrip("www.")
+        # removeprefix, not lstrip("www."): lstrip strips the CHARACTERS w and ".",
+        # turning "who.int" into "ho.int" and "wikipedia.org" into "ikipedia.org".
+        host = urlparse(url).netloc.lower().removeprefix("www.")
     except Exception:
         return 20
 

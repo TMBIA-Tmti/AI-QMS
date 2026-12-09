@@ -22,15 +22,30 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from src.database.crossexam_store import CrossExamStore, get_crossexam_store
+from src.llm_providers import LLMCallError, raise_for_llm_error
 from src.utils.safe_io import atomic_write_json
 
 logger = logging.getLogger(__name__)
+
+# One retry for a failed / unparseable meta-analysis call; the pause is a
+# module constant so tests can set it to 0.
+_LLM_MAX_ATTEMPTS = 2
+_LLM_RETRY_PAUSE_SECONDS = 1.0
+# Key set by _parse_meta_response when no JSON object could be recovered.
+_UNPARSED_MARKER = "_unparsed"
+
+
+def _retry_pause() -> None:
+    if _LLM_RETRY_PAUSE_SECONDS > 0:
+        time.sleep(_LLM_RETRY_PAUSE_SECONDS)
 
 __all__ = [
     "run_meta_analysis",
@@ -203,7 +218,12 @@ class MetaAnalysisResult:
         tuning_applied: bool = False,
         tuning_history: list[dict] | None = None,
     ):
-        self.analysis_id = analysis_id or f"ma_{int(time.time())}"
+        # Milliseconds + a short random suffix: two analyses started in the
+        # same second used to share one file name (the later overwrote the
+        # earlier).  Old second-based ids still sort correctly by name.
+        self.analysis_id = analysis_id or (
+            f"ma_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        )
         self.timestamp = timestamp or datetime.now().isoformat()
         self.record_count = record_count
         self.llm_response = llm_response or {}
@@ -382,32 +402,58 @@ def run_meta_analysis(
     result = MetaAnalysisResult(record_count=len(records))
 
     try:
-        response = llm_completion_fn(
-            messages=messages,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=False,
-        )
+        # A failed call comes back as "[ERROR] …" content (llm_providers error
+        # protocol).  It used to be stored — and saved to disk — as if it were
+        # the analysis summary.  Retry once, then fail without saving.
+        last_error: Exception | None = None
+        parsed = None
+        for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+            if attempt > 1:
+                logger.warning("Meta-analysis retry after failure: %s", last_error)
+                _retry_pause()
+            try:
+                response = llm_completion_fn(
+                    messages=messages,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=False,
+                )
+                raise_for_llm_error(response, "Cross-exam meta-analysis")
+            except LLMCallError as exc:
+                last_error = exc
+                continue
 
-        response_text = response.get("content", "")
-        usage = response.get("usage", {})
-        result.raw_response = response_text
-        result.model = response.get("model", model)
-        result.usage = usage
+            response_text = response.get("content", "")
+            usage = response.get("usage") or {}
+            result.raw_response = response_text
+            result.model = response.get("model") or model
+            result.usage = usage
 
-        # Parse JSON response
-        parsed = _parse_meta_response(response_text)
-        result.llm_response = parsed
+            candidate = _parse_meta_response(response_text)
+            if candidate.get(_UNPARSED_MARKER):
+                last_error = LLMCallError(
+                    "Cross-exam meta-analysis: model reply is not a valid JSON object",
+                    response,
+                )
+                continue
+            parsed = candidate
+            break
 
-        # Save result to disk
-        _save_meta_analysis(result)
+        if parsed is None:
+            raise last_error or LLMCallError("Cross-exam meta-analysis failed")
+
+        result.llm_response = _normalize_meta_response(parsed)
 
         logger.info(
             "Meta-analysis complete: score=%.2f, findings=%d",
             result.quality_score,
             len(result.findings),
         )
+
+        # Save LAST: anything that can still fail above must not leave a file
+        # on disk that disagrees with the failure result returned below.
+        _save_meta_analysis(result)
 
     except Exception as e:
         logger.error(f"Meta-analysis failed: {e}")
@@ -534,6 +580,42 @@ def get_latest_meta_analysis() -> Optional[MetaAnalysisResult]:
 # ============================================================
 
 
+def _normalize_meta_response(parsed: dict) -> dict:
+    """Coerce the fields callers compute with: the reply is model JSON, so a
+    ``quality_score`` may come back as a string and ``findings`` as null.
+
+    ``quality_score`` becomes a float; one that is not a number is recorded
+    as 0.0 — this module's value for an unknown/failed score — with a warning.
+    """
+    data = dict(parsed)
+    raw_score = data.get("quality_score")
+    try:
+        if isinstance(raw_score, bool):
+            raise ValueError("boolean is not a score")
+        score = float(raw_score.strip() if isinstance(raw_score, str) else raw_score)
+        if not math.isfinite(score):
+            raise ValueError("not finite")
+    except (TypeError, ValueError):
+        logger.warning(
+            "Meta-analysis: quality_score %r is not a number; recorded as 0.0 (unknown)",
+            raw_score,
+        )
+        score = 0.0
+    data["quality_score"] = score
+    summary = data.get("summary")
+    data["summary"] = summary if isinstance(summary, str) else ("" if summary is None else str(summary))
+    if not isinstance(data.get("findings"), list):
+        data["findings"] = []
+    recommendations = data.get("recommendations")
+    if isinstance(recommendations, str):
+        data["recommendations"] = [recommendations]
+    elif not isinstance(recommendations, list):
+        data["recommendations"] = []
+    if not isinstance(data.get("prompt_tuning"), dict):
+        data["prompt_tuning"] = {}
+    return data
+
+
 def _parse_meta_response(response_text: str) -> dict:
     """Parse the LLM meta-analysis response (JSON).
 
@@ -567,11 +649,13 @@ def _parse_meta_response(response_text: str) -> dict:
         except json.JSONDecodeError:
             pass
 
-    # Fallback: return raw text as summary
+    # Fallback: return raw text as summary.  The marker tells
+    # run_meta_analysis that this is NOT a real analysis (retry / fail).
     return {
         "summary": text[:500],
         "quality_score": 0.0,
         "findings": [],
         "recommendations": [],
         "prompt_tuning": {},
+        _UNPARSED_MARKER: True,
     }

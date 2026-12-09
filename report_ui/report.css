@@ -3802,3 +3802,95 @@ body {
     border-radius: 4px;
     margin-top: 4px;
 }
+
+/* ============================================================
+   "Cannot judge" verdicts (insufficient_data / not_applicable)
+   Neutral styles, distinct from pass / partial / fail colours.
+   ============================================================ */
+:root {
+    --not-applicable: #475569;
+    --not-applicable-bg: #e2e8f0;
+}
+
+.badge-na      { background: var(--not-applicable-bg); color: var(--not-applicable); border: 1px dashed #94a3b8; }
+.badge-unknown { background: #f8fafc; color: var(--text-secondary); border: 1px dotted #cbd5e1; }
+
+.card-insufficient .card-value { color: var(--insufficient); }
+.card-na .card-value           { color: var(--not-applicable); }
+
+.summary-assessed-note {
+    padding: 0 32px 12px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+}
+.summary-assessed-note:empty { display: none; }
+.summary-assessed-note .note-rate { font-weight: 600; color: var(--text); }
+.summary-assessed-note .note-unassessed { color: var(--insufficient); }
+.summary-assessed-note .legacy-numbering-note {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: var(--insufficient-bg);
+    color: var(--insufficient);
+    font-size: 0.75rem;
+}
+
+.verdict-basis-note,
+.verdict-rule-note {
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    margin-top: 3px;
+    line-height: 1.3;
+    cursor: help;
+}
+.verdict-rule-note { color: #7c3aed; }
+
+.verdict-info-section {
+    background: var(--insufficient-bg);
+    border: 1px solid #e5e7eb;
+    border-left: 3px solid var(--insufficient);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 12px 0;
+    font-size: 0.82rem;
+}
+.verdict-info-section h4 { margin: 0 0 6px; font-size: 0.85rem; }
+.verdict-info-quote {
+    font-style: italic;
+    color: var(--text-secondary);
+    border-left: 2px solid #cbd5e1;
+    padding-left: 8px;
+    margin-top: 4px;
+}
+.verdict-info-verified   { color: var(--compliant); }
+.verdict-info-unverified { color: var(--partial); }
+
+.evidence-item.unassessed {
+    border-left: 3px dashed var(--insufficient);
+    background: var(--insufficient-bg);
+}
+.evidence-editor-item.unassessed { opacity: 0.85; }
+.evidence-stat-item.stat-unassessed .stat-value { color: var(--insufficient); }
+
+/* Session expired (HTTP 401) banner */
+.auth-expired-banner {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 3000;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 12px 24px;
+    background: #fff7ed;
+    border-bottom: 2px solid var(--risk-deadline);
+    color: #7c2d12;
+    font-size: 0.9rem;
+    box-shadow: var(--shadow-md);
+}
+.auth-expired-banner .auth-expired-msg { font-weight: 600; }
+.auth-expired-banner .auth-expired-hint { flex-basis: 100%; font-size: 0.78rem; color: #9a3412; }

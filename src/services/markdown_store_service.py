@@ -5,6 +5,7 @@ Singleton service for cross-agent access to Markdown storage.
 v2.4.8 - New file for shared storage access
 """
 
+import logging
 import os
 import threading
 from pathlib import Path
@@ -12,6 +13,27 @@ from typing import Optional, List
 
 # Import the storage manager
 from src.storage.markdown_storage import MarkdownStorageManager
+
+logger = logging.getLogger(__name__)
+
+
+def _vector_index_sync(event: str, doc_id: str, markdown_path: Optional[str] = None) -> None:
+    """Storage -> vector index hook (feedback 1207, bugs 8/9).
+
+    Called synchronously by MarkdownStorageManager after a version update or
+    an obsolete.  Delegates to rag_ingestion, which only schedules work on the
+    event loop running in THIS thread (never blocks, never creates a loop);
+    without one the change is reconciled by the next ingest_all_documents().
+    Imported lazily so the storage layer does not pull in the vector stack.
+    """
+    try:
+        from src.services import rag_ingestion
+    except Exception as exc:  # pragma: no cover - optional dependency chain
+        logger.debug("Vector index sync unavailable: %s", exc)
+        return
+    schedule = getattr(rag_ingestion, "schedule_vector_index_sync", None)
+    if schedule is not None:
+        schedule(event, doc_id, markdown_path)
 
 
 # ============================================================
@@ -42,7 +64,12 @@ def get_markdown_store() -> MarkdownStorageManager:
                 storage_root = os.environ.get(
                     "AIQMS_MARKDOWN_STORAGE_ROOT", _get_default_storage_root()
                 )
-                _instance = MarkdownStorageManager(base_path=storage_root)
+                # Only the production singleton keeps the search index in
+                # step with version updates / obsoletes; ad-hoc managers
+                # (tests, scripts) never touch the vector store.
+                _instance = MarkdownStorageManager(
+                    base_path=storage_root, index_sync=_vector_index_sync
+                )
 
     return _instance
 
@@ -211,7 +238,8 @@ class MarkdownStoreService:
     ) -> dict:
         """
         v2.7.0: Mark a document as obsolete (作廢).
-        Deletes files but keeps registry record for audit trail.
+        2026-12: files are moved to <storage>/_archive (never deleted) and the
+        registry record is kept for the audit trail.
 
         Args:
             doc_id: Document identifier
@@ -219,7 +247,8 @@ class MarkdownStoreService:
             user_id: User who performed the action
 
         Returns:
-            Dict with success status and details
+            Dict with success status and details ('files_archived_count',
+            'archive_path'; legacy 'files_deleted_count' is always 0)
         """
         return self._manager.obsolete_document(
             doc_id=doc_id,

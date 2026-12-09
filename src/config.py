@@ -152,13 +152,40 @@ def _auth_effectively_enabled() -> bool:
     if _forced in ("false", "0", "no"):
         return False
     try:
-        from src.utils.auth_store import load_users
+        from src.utils.auth_store import AuthStoreCorruptError, load_users
 
-        return bool(load_users())
+        try:
+            return bool(load_users())
+        except AuthStoreCorruptError:
+            # Fail closed: the accounts file exists but cannot be read. Turning
+            # login OFF here would open the whole system, so keep it ON (nobody
+            # can log in until the file is repaired).
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning(
+                "Accounts file exists but is unreadable or corrupt: login stays "
+                "ENABLED and nobody can sign in. Restore the file from a backup "
+                "or re-create users with scripts/create_qms_user.py. Set "
+                "QMS_AUTH_ENABLED=false to override explicitly."
+            )
+            return True
     except Exception:
-        # 帳號庫讀取失敗（例如檔案損毀）時，保守起見視為「尚無帳號」，
-        # 不因為讀取失敗而意外把整個系統鎖死。
-        return False
+        # Unexpected error while checking the accounts: fail closed when the
+        # accounts file exists (same rule as for a corrupt file), so an
+        # unrelated error cannot switch login off.  No file = convenience mode.
+        import logging as _logging
+
+        try:
+            from src.utils.auth_store import store_path
+
+            exists = store_path().exists()
+        except Exception:
+            exists = False
+        _logging.getLogger(__name__).warning(
+            "Could not evaluate the accounts file (unexpected error); login is %s.",
+            "kept ENABLED because the accounts file exists" if exists else "OFF (no accounts file)",
+        )
+        return exists
 
 
 AUTH_ENABLED = _auth_effectively_enabled()
@@ -169,6 +196,61 @@ AUTH_ENABLED = _auth_effectively_enabled()
 # ============================================================
 
 LIGHTRAG_WORKING_DIR = os.getenv("LIGHTRAG_WORKING_DIR", "./data/lightrag")
+
+
+# ============================================================
+# Compliance-analysis pipeline tuning (2026-12 developer feedback)
+# ============================================================
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean env var ("1/true/yes/on" → True, "0/false/no/off" → False)."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    """Read an integer env var; fall back to ``default`` on a bad value."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Phase 1 gap scan — how much of each document the model is shown.
+# Was hard-coded to 15,000 characters, which silently cut off most long
+# procedures.  Anything beyond the limit is still truncated, but the
+# truncation is now recorded on the row instead of being silent.
+GAP_SCAN_MAX_CONTENT_CHARS: int = _env_int("QMS_GAP_SCAN_MAX_CONTENT_CHARS", 60000, minimum=1000)
+
+# Phase 1 gap scan — how many clauses share one model call.
+# 1 = one clause per call (most accurate: asking every clause of a document in
+# a single prompt was measured to miss elements that a per-clause call finds).
+# 0 = legacy behaviour: all clauses of a document in one call.
+GAP_SCAN_CLAUSES_PER_CALL: int = _env_int("QMS_GAP_SCAN_CLAUSES_PER_CALL", 1, minimum=0)
+
+# Phase 1 gap scan — keyword pre-filter.  When True, clauses whose keywords do
+# not match the document title are NOT sent to the model.  Off by default:
+# every row is analysed.  Even when turned on, a pre-filtered row is reported
+# as "not analysed / insufficient data", never as "non-compliance".
+GAP_SCAN_KEYWORD_PREFILTER: bool = _env_bool("QMS_GAP_SCAN_KEYWORD_PREFILTER", False)
+
+# Phase 5 cross-examination — write an agreed verdict back to the row.
+# Off by default: the debate only RECORDS both sides' proposed verdict and
+# flags the row for RA review; a human decides.  When True, the verdict is
+# changed only if every guard passes (see verifier.apply_debate_writeback).
+DEBATE_VERDICT_WRITEBACK: bool = _env_bool("QMS_DEBATE_VERDICT_WRITEBACK", False)
+
+# Phase 5 cross-examination — look up related passages from OTHER documents in
+# the vector store and hand them to both sides as cross-document context.
+# Degrades to "no extra context" when the vector store is unavailable.
+DEBATE_CROSS_DOC_RETRIEVAL: bool = _env_bool("QMS_DEBATE_CROSS_DOC_RETRIEVAL", True)
+DEBATE_CROSS_DOC_TOP_K: int = _env_int("QMS_DEBATE_CROSS_DOC_TOP_K", 3, minimum=0)
 
 
 # ============================================================

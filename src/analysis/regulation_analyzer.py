@@ -35,12 +35,31 @@ from src.analysis.compliance_rules import (
     save_crawled_regulation,
     generate_profile_id_from_region,
 )
+from src.analysis.clause_numbering import ISO_13485_2016_CLAUSES
+from src.llm_providers import is_llm_error_response
 
 logger = logging.getLogger(__name__)
 
+# Statuses that are not a judgement about the clause: "na" says the regulation
+# does not address it, "not_analyzed" says the model never answered for it.
+# Neither may count as "mapped" (quality ratio, progress message).
+_UNJUDGED_STATUSES = (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)
+
+# Told to the model so that clause numbers it reads (crawled texts often cite
+# the 2003 edition) or writes (related_iso_clauses) follow the 2016 edition.
+_NUMBERING_NOTE = (
+    "Clause numbers follow ISO 13485:2016 (e.g. 4.2.3 = Medical device file, "
+    "4.2.4 = Control of documents, 4.2.5 = Control of records, 7.3.2 = Design and "
+    "development planning, 7.5.8 = Identification incl. UDI, 8.2.4 = Internal audit). "
+    "Judge each clause by its title; regulations citing the 2003 edition may use "
+    "other numbers for the same topic.\n"
+)
+_ISO_2016_CLAUSE_IDS = ", ".join(ISO_13485_2016_CLAUSES)
+_ISO_2016_CLAUSE_LIST = "; ".join(f"{cid} {title}" for cid, title in ISO_13485_2016_CLAUSES.items())
+
 from src.services.regulatory_source_check import reject_reason as _reject_reason
 
-_BATCH_SIZE = 24  # clauses per LLM call (71 clauses → 3 batches)
+_BATCH_SIZE = 24  # clauses per LLM call (67 ISO 13485:2016 clauses → 3 batches)
 _MAX_CONCURRENT_BATCHES = 3
 _MAX_RETRIES_BATCH = 2  # retry on timeout (3 total attempts)
 _MAX_REGULATORY_TEXT_CHARS = 12000  # truncate crawled text per LLM call
@@ -89,14 +108,17 @@ _UNIQUE_REQ_KEYWORDS: list[str] = [
     "clinical", "conformity", "approval", "license", "permit", "certif",
 ]
 
-# Per-clause keyword index for focused text pre-filtering (Direction C)
+# Per-clause keyword index for focused text pre-filtering (Direction C).
+# Keys are ISO 13485:2016 clause ids (``clause_numbering.ISO_13485_2016_CLAUSES``);
+# the 2026-12 renumbering moved the entries that were keyed by the legacy /
+# 2003 numbering (document control was "4.2.3", identification "7.5.3", …).
 _CLAUSE_KEYWORDS: dict[str, list[str]] = {
     "4.1":    ["quality management system", "QMS", "quality system", "process", "outsourc"],
     "4.2.1":  ["document", "record", "quality manual", "procedure"],
     "4.2.2":  ["quality manual"],
-    "4.2.3":  ["document control", "document approval", "document review", "master list"],
-    "4.2.4":  ["record control", "record retention", "records"],
-    "4.2.5":  ["technical file", "device master record", "DHF", "device history"],
+    "4.2.3":  ["medical device file", "technical file", "technical documentation", "device master record"],
+    "4.2.4":  ["document control", "document approval", "document review", "master list"],
+    "4.2.5":  ["record control", "record retention", "records"],
     "5.1":    ["management commitment", "top management", "quality policy", "resource"],
     "5.2":    ["customer focus", "customer requirement", "customer satisfaction"],
     "5.3":    ["quality policy"],
@@ -117,47 +139,43 @@ _CLAUSE_KEYWORDS: dict[str, list[str]] = {
     "7.2.1":  ["customer requirement", "product requirement", "applicable regulation"],
     "7.2.2":  ["review of requirement", "contract review"],
     "7.2.3":  ["customer communication", "complaint", "feedback"],
-    "7.3.1":  ["design", "development planning"],
-    "7.3.2":  ["design input", "design requirement"],
-    "7.3.3":  ["design output"],
-    "7.3.4":  ["design review"],
-    "7.3.5":  ["design verification"],
-    "7.3.6":  ["design validation", "clinical evaluation"],
-    "7.3.7":  ["design transfer"],
-    "7.3.8":  ["design change", "design control change"],
-    "7.3.9":  ["design history file", "DHF"],
-    "7.3.10": ["software", "software lifecycle"],
+    "7.3.1":  ["design control", "design and development procedure"],
+    "7.3.2":  ["design", "development planning"],
+    "7.3.3":  ["design input", "design requirement"],
+    "7.3.4":  ["design output"],
+    "7.3.5":  ["design review"],
+    "7.3.6":  ["design verification"],
+    "7.3.7":  ["design validation", "clinical evaluation"],
+    "7.3.8":  ["design transfer"],
+    "7.3.9":  ["design change", "design control change"],
+    "7.3.10": ["design history file", "DHF", "design and development file"],
     "7.4.1":  ["purchasing", "supplier", "procurement", "approved supplier"],
     "7.4.2":  ["purchasing information", "purchase order"],
     "7.4.3":  ["incoming inspection", "verification of purchased product"],
     "7.5.1":  ["production", "service provision", "manufacturing control"],
     "7.5.2":  ["cleanliness", "contamination", "sterile product"],
-    "7.5.3":  ["identification", "traceability", "lot number", "UDI", "unique device"],
-    "7.5.4":  ["customer property", "customer-supplied"],
-    "7.5.5":  ["preservation", "storage", "handling"],
-    "7.5.6":  ["process validation", "special process"],
-    "7.5.7":  ["sterile medical device"],
-    "7.5.8":  ["implantable device"],
-    "7.5.9":  ["traceability"],
-    "7.5.9.1":["active implantable", "implantable device", "traceability"],
-    "7.5.9.2":["particular requirement for traceability"],
-    "7.5.10": ["customer property"],
-    "7.5.11": ["preservation of product"],
+    "7.5.3":  ["installation"],
+    "7.5.4":  ["servicing", "service activities"],
+    "7.5.5":  ["sterile medical device", "sterilization batch", "sterilization process"],
+    "7.5.6":  ["process validation", "special process", "software validation"],
+    "7.5.7":  ["sterilization validation", "sterile barrier"],
+    "7.5.8":  ["identification", "lot number", "UDI", "unique device"],
+    "7.5.9.1":["traceability"],
+    "7.5.9.2":["active implantable", "implantable device", "traceability"],
+    "7.5.10": ["customer property", "customer-supplied"],
+    "7.5.11": ["preservation", "storage", "handling", "preservation of product"],
     "7.6":    ["monitoring equipment", "measuring equipment", "calibrat", "measurement"],
     "8.1":    ["measurement", "analysis", "improvement"],
     "8.2.1":  ["feedback", "customer feedback", "post-market"],
     "8.2.2":  ["complaint", "complaint handling", "adverse event", "vigilance"],
     "8.2.3":  ["regulatory reporting", "adverse event report", "competent authority"],
-    "8.2.4":  ["internal audit"],
-    "8.2.4.1":["internal audit"],
-    "8.2.4.2":["audit"],
+    "8.2.4":  ["internal audit", "audit criteria", "audit"],
     "8.2.5":  ["monitoring", "measurement of process"],
     "8.2.6":  ["monitoring of product", "acceptance criteria"],
-    "8.3":    ["nonconforming product", "nonconformance", "non-conforming"],
-    "8.3.1":  ["nonconforming product general"],
-    "8.3.2":  ["response to nonconforming product"],
-    "8.3.3":  ["rework"],
-    "8.3.4":  ["returned product"],
+    "8.3.1":  ["nonconforming product", "nonconformance", "non-conforming"],
+    "8.3.2":  ["nonconforming product", "before delivery", "concession"],
+    "8.3.3":  ["nonconforming product", "after delivery", "advisory notice"],
+    "8.3.4":  ["rework"],
     "8.4":    ["data analysis", "analysis of data"],
     "8.5.1":  ["improvement", "continual improvement"],
     "8.5.2":  ["corrective action", "CAPA", "root cause"],
@@ -172,37 +190,40 @@ _CLAUSE_KEYWORDS_ZH: dict[str, list[str]] = {
     "4.1":    ["品質管理系統", "品質系統", "外包", "過程"],
     "4.2.1":  ["文件", "記錄", "品質手冊", "程序書"],
     "4.2.2":  ["品質手冊"],
-    "4.2.3":  ["文件管制", "文件審查", "文件核准", "文件版次", "主清單"],
-    "4.2.4":  ["記錄管制", "記錄保存", "記錄保管"],
-    "4.2.5":  ["技術文件", "器材主記錄", "設計歷史"],
+    "4.2.3":  ["醫療器材檔案", "技術文件", "器材主記錄"],
+    "4.2.4":  ["文件管制", "文件審查", "文件核准", "文件版次", "主清單"],
+    "4.2.5":  ["記錄管制", "記錄保存", "記錄保管"],
     "5.6.1":  ["管理審查", "管理階層審查"],
     "6.2":    ["人力資源", "職能", "訓練", "資格", "教育訓練"],
     "6.3":    ["基礎設施", "設施", "設備維護"],
     "7.2.1":  ["顧客要求", "產品要求", "適用法規"],
-    "7.3.2":  ["設計輸入", "設計要求"],
-    "7.3.5":  ["設計驗證"],
-    "7.3.6":  ["設計確認", "臨床評估"],
+    "7.3.3":  ["設計輸入", "設計要求"],
+    "7.3.6":  ["設計驗證"],
+    "7.3.7":  ["設計確認", "臨床評估"],
+    "7.3.10": ["設計歷史", "設計與開發檔案"],
     "7.4.1":  ["採購", "供應商", "核准供應商"],
-    "7.5.3":  ["識別", "追溯", "批號", "唯一器材識別"],
     "7.5.6":  ["製程驗證", "特殊製程"],
+    "7.5.8":  ["識別", "批號", "唯一器材識別"],
+    "7.5.9.1":["追溯"],
     "7.6":    ["量測設備", "校正", "量測管理"],
     "8.2.1":  ["回饋", "顧客回饋", "上市後監視"],
     "8.2.2":  ["抱怨", "客訴", "抱怨處理", "不良事件"],
     "8.2.3":  ["法規通報", "不良事件通報", "主管機關"],
     "8.2.4":  ["內部稽核"],
-    "8.3":    ["不符合品", "不符合事項"],
+    "8.3.1":  ["不符合品", "不符合事項"],
     "8.5.2":  ["矯正措施", "根本原因"],
     "8.5.3":  ["預防措施"],
 }
 
 _CLAUSE_KEYWORDS_JA: dict[str, list[str]] = {
-    "4.2.3":  ["文書管理", "文書の承認", "文書の版管理", "マスターリスト"],
-    "4.2.4":  ["記録管理", "記録の保管"],
+    "4.2.4":  ["文書管理", "文書の承認", "文書の版管理", "マスターリスト"],
+    "4.2.5":  ["記録管理", "記録の保管"],
     "5.6.1":  ["マネジメントレビュー"],
     "6.2":    ["人的資源", "力量", "トレーニング", "教育訓練"],
-    "7.3.2":  ["設計入力", "設計要求事項"],
+    "7.3.3":  ["設計入力", "設計要求事項"],
     "7.4.1":  ["購買", "供給者管理", "承認業者"],
-    "7.5.3":  ["識別", "トレーサビリティ"],
+    "7.5.8":  ["識別"],
+    "7.5.9.1":["トレーサビリティ"],
     "8.2.1":  ["市販後調査", "フィードバック"],
     "8.2.2":  ["苦情処理", "クレーム", "不具合"],
     "8.2.3":  ["規制当局への報告", "副作用報告"],
@@ -210,11 +231,12 @@ _CLAUSE_KEYWORDS_JA: dict[str, list[str]] = {
 }
 
 _CLAUSE_KEYWORDS_KO: dict[str, list[str]] = {
-    "4.2.3":  ["문서 관리", "문서 승인", "문서 개정"],
+    "4.2.4":  ["문서 관리", "문서 승인", "문서 개정"],
     "6.2":    ["인적 자원", "역량", "교육 훈련"],
-    "7.3.2":  ["설계 입력", "설계 요구사항"],
+    "7.3.3":  ["설계 입력", "설계 요구사항"],
     "7.4.1":  ["구매", "공급자 관리"],
-    "7.5.3":  ["식별", "추적성"],
+    "7.5.8":  ["식별"],
+    "7.5.9.1":["추적성"],
     "8.2.1":  ["시판 후 조사", "피드백"],
     "8.2.2":  ["불만 처리", "이상 사례"],
     "8.2.3":  ["규제 기관 보고"],
@@ -601,6 +623,8 @@ Respond with a JSON array (max 5 items). Each item:
   "source_agency": "{agency}"
 }}
 
+related_iso_clauses: ISO 13485:2016 clause numbers only, chosen from: {_ISO_2016_CLAUSE_IDS}
+
 If no additional QMS requirements found, return empty array: []"""
 
         messages = [{"role": "user", "content": prompt}]
@@ -616,15 +640,26 @@ If no additional QMS requirements found, return empty array: []"""
                     llm_completion_fn, messages=messages, model=model,
                     temperature=0.1, max_tokens=2048, stream=False,
                 )
-            raw = resp.get("content", "") if isinstance(resp, dict) else str(resp)
-            # Extract JSON array
-            import re as _re
-            m = _re.search(r'\[.*?\]', raw, _re.DOTALL)
-            if not m:
+            # A failed call returns {"content": "[ERROR] …", "all_failed": True}.
+            if is_llm_error_response(resp):
+                logger.warning(f"analyze_supplemental_guidance: LLM call failed for {agency}")
                 continue
-            items = json.loads(m.group())
+            raw = resp.get("content", "") if isinstance(resp, dict) else str(resp)
+            # The old non-greedy r'\[.*?\]' stopped at the "]" of the first
+            # nested "related_iso_clauses" list, so every real answer failed to
+            # parse; the shared parser handles nesting, code fences and prose.
+            items = _parse_json_from_response(raw)
+            if isinstance(items, dict):
+                items = [items]
+            if not isinstance(items, list):
+                continue
             for item in items:
-                title_key = item.get("title_en", "")[:40].lower()
+                if not isinstance(item, dict):
+                    continue
+                title_en = item.get("title_en")
+                if not isinstance(title_en, str):
+                    continue
+                title_key = title_en[:40].lower()
                 if title_key in seen_titles or not title_key:
                     continue
                 seen_titles.add(title_key)
@@ -771,7 +806,8 @@ async def analyze_regulation_with_llm(
         batch_clauses = [
             {
                 "clause_id": cid,
-                "title": ISO_13485_CHECKLIST.get(cid, {}).get("title", ""),
+                "title": ISO_13485_CHECKLIST.get(cid, {}).get("title")
+                or ISO_13485_2016_CLAUSES.get(cid, ""),
                 "audit_question": ISO_13485_CHECKLIST.get(cid, {}).get(
                     "audit_question", ""
                 ),
@@ -866,7 +902,14 @@ async def analyze_regulation_with_llm(
             parsed = _parse_json_from_response(response_text)
             if parsed and isinstance(parsed, list):
                 for item in parsed:
+                    # Model output: one odd item (not an object, a confidence of
+                    # "high" / null, …) is skipped — its clause falls back to
+                    # NOT_ANALYZED below — instead of aborting the whole analysis.
+                    if not isinstance(item, dict):
+                        continue
                     cid = item.get("clause_id", "")
+                    if not isinstance(cid, str):
+                        continue
                     if cid and cid in ISO_13485_CHECKLIST:
                         # Parse within_clause_deltas if present
                         raw_deltas = item.get("within_clause_deltas", [])
@@ -893,7 +936,7 @@ async def analyze_regulation_with_llm(
                                         delta_type=dd.get("delta_type", "other"),
                                         audit_impact=dd.get("audit_impact", "major"),
                                         expected_evidence=dd.get("expected_evidence", []),
-                                        confidence=min(1.0, max(0.0, float(dd.get("confidence", 0.5)))),
+                                        confidence=_safe_conf(dd.get("confidence", 0.5)),
                                     ))
 
                         iso_mapped[cid] = ClauseMapping(
@@ -903,9 +946,7 @@ async def analyze_regulation_with_llm(
                             rationale_en=item.get("rationale_en", ""),
                             rationale_zh=item.get("rationale_zh", ""),
                             method=MappingMethod.LLM_ANALYSIS,
-                            confidence=min(
-                                1.0, max(0.0, float(item.get("confidence", 0.5)))
-                            ),
+                            confidence=_safe_conf(item.get("confidence", 0.5)),
                             notes=item.get("notes", ""),
                             original_text=item.get("original_text", ""),
                             original_lang=item.get("original_lang", ""),
@@ -929,9 +970,16 @@ async def analyze_regulation_with_llm(
                 await send_progress_fn(_batch_done_msg)
             return
 
-    await asyncio.gather(
-        *[_run_batch(idx, batch) for idx, batch in enumerate(batches, 1)]
+    # return_exceptions: one batch that raises must not discard the other
+    # batches' work (and the profile) — its clauses fall back to NOT_ANALYZED.
+    _batch_outcomes = await asyncio.gather(
+        *[_run_batch(idx, batch) for idx, batch in enumerate(batches, 1)],
+        return_exceptions=True,
     )
+    for (_b_idx, _b_clauses), _outcome in zip(enumerate(batches, 1), _batch_outcomes):
+        if isinstance(_outcome, BaseException):
+            logger.error(f"Batch {_b_idx} failed unexpectedly, using fallback: {_outcome!r}")
+            _fill_batch_fallback(iso_mapped, _b_clauses)
 
     # Fill any missing clauses with NOT_ANALYZED
     for cid in clause_ids:
@@ -1034,6 +1082,8 @@ async def analyze_regulation_with_llm(
             parsed = _parse_json_from_response(response_text)
             if parsed and isinstance(parsed, list):
                 for idx, item in enumerate(parsed, 1):
+                    if not isinstance(item, dict):
+                        continue  # model output: skip a non-object item
                     req_id = item.get("req_id", f"{profile_id}-{idx:03d}")
                     unique_reqs.append(
                         UniqueRequirement(
@@ -1051,9 +1101,7 @@ async def analyze_regulation_with_llm(
                             rationale_en=item.get("rationale_en", ""),
                             rationale_zh=item.get("rationale_zh", ""),
                             method=MappingMethod.LLM_ANALYSIS,
-                            confidence=min(
-                                1.0, max(0.0, float(item.get("confidence", 0.5)))
-                            ),
+                            confidence=_safe_conf(item.get("confidence", 0.5)),
                             original_text=item.get("original_text", ""),
                             original_lang=item.get("original_lang", ""),
                             english_translation=item.get("english_translation", ""),
@@ -1106,17 +1154,25 @@ async def analyze_regulation_with_llm(
             )
 
     # ── Step 3: Build and save profile ──
-    # D-2: compute content_quality based on non-na ratio
+    # D-2: compute content_quality from the clauses that got a real judgement.
+    # NOT_ANALYZED (failed / timed-out batch) is no judgement: counting it made
+    # a crawl whose every batch failed "ok" quality with "67/67" mappings.
     _non_na_count = sum(
-        1 for m in iso_mapped.values()
-        if m.status != MappingStatus.NOT_APPLICABLE
+        1 for m in iso_mapped.values() if m.status not in _UNJUDGED_STATUSES
+    )
+    _not_analyzed_count = sum(
+        1 for m in iso_mapped.values() if m.status == MappingStatus.NOT_ANALYZED
     )
     _total_clauses = max(len(iso_mapped), 1)
     _non_na_ratio = _non_na_count / _total_clauses
     _fallback_used = any(
         ct.get("content_source") == "pre-written" for ct in crawled_texts
     )
-    if _fallback_used:
+    if _not_analyzed_count * 2 > _total_clauses:
+        # More than half of the clauses were never analysed — whatever the
+        # source text was, the profile cannot be trusted.
+        _content_quality = "low"
+    elif _fallback_used:
         _content_quality = "fallback_used"
     elif _non_na_ratio < 0.05:
         _content_quality = "low"
@@ -1209,9 +1265,7 @@ async def analyze_regulation_with_llm(
         )
 
     if send_progress_fn:
-        mapped_count = sum(
-            1 for m in iso_mapped.values() if m.status != MappingStatus.NOT_APPLICABLE
-        )
+        mapped_count = _non_na_count  # real judgements only (see content_quality)
         _type1_reqs = [r for r in unique_reqs if not r.is_within_clause_delta]
         _type2_reqs = [r for r in unique_reqs if r.is_within_clause_delta]
 
@@ -1331,7 +1385,8 @@ def _build_clause_batch_prompt_compact(
 
     system_prompt = (
         "You are a medical device QMS regulatory specialist.\n"
-        "Analyze how a country's medical device regulation maps to ISO 13485:2016 clauses.\n\n"
+        "Analyze how a country's medical device regulation maps to ISO 13485:2016 clauses.\n"
+        + _NUMBERING_NOTE + "\n"
         "Status values:\n"
         '- "full": covers ALL requirements of the ISO clause\n'
         '- "partial": covers main intent but misses sub-requirements\n'
@@ -1392,7 +1447,8 @@ def _build_unique_requirements_prompt_compact(
         "Rules:\n"
         "1. Base ALL analysis STRICTLY on the provided text.\n"
         "2. Set confidence < 0.4 when text evidence is insufficient.\n"
-        "3. Output at most 8 requirements; prioritise critical then major audit_impact.\n\n"
+        "3. Output at most 8 requirements; prioritise critical then major audit_impact.\n"
+        f"4. related_iso_clauses: ISO 13485:2016 clause numbers only, from: {_ISO_2016_CLAUSE_IDS}.\n\n"
         "Output ONLY a valid JSON array. Each element:\n"
         "{\n"
         f'  "req_id": "{profile_id}-001",\n'
@@ -1456,7 +1512,8 @@ def _build_clause_batch_prompt(
         "You have conducted regulatory audits in Asia-Pacific, EU, and North America.\n\n"
         "Your task: Determine how a country's medical device regulation maps to ISO 13485 "
         "clauses. Apply the MDSAP audit principle: distinguish between regulations that "
-        "MENTION a requirement versus those that SUBSTANTIVELY IMPLEMENT it.\n\n"
+        "MENTION a requirement versus those that SUBSTANTIVELY IMPLEMENT it.\n"
+        + _NUMBERING_NOTE + "\n"
         "CRITICAL ANALYSIS RULES (from ISO 13485:2016 audit practice):\n"
         "1. Language plausibility ≠ legal correctness: a regulation may use similar "
         "   terminology but differ in scope, applicability threshold, or enforcement.\n"
@@ -1533,7 +1590,7 @@ def _build_clause_batch_prompt(
         '    "english_translation": "Manufacturers shall establish a quality management system '
         'covering all phases of the product lifecycle...",\n'
         '    "semantic_note": "Uses \'lifecycle QMS\' terminology vs ISO 13485 \'product realization\'; '
-        'functionally equivalent. Outsourced process control (4.1.6) confirmed in Article 7.",\n'
+        'functionally equivalent. Outsourced process control (clause 4.1) confirmed in Article 7.",\n'
         '    "confidence": 0.88\n'
         "  }\n"
         "]"
@@ -1607,7 +1664,9 @@ def _build_unique_requirements_prompt(
         "   - 0.8-1.0: Explicit statutory article with clear obligation and penalty\n"
         "   - 0.5-0.7: Implied requirement or indirect reference with partial evidence\n"
         "   - 0.3-0.5: Regulatory intent unclear; text evidence limited\n"
-        "   - < 0.3: Very limited crawled text — flag as insufficient evidence\n\n"
+        "   - < 0.3: Very limited crawled text — flag as insufficient evidence\n"
+        "4. related_iso_clauses (all types) must use ISO 13485:2016 clause numbers from this list:\n"
+        f"   {_ISO_2016_CLAUSE_LIST}\n\n"
         "ANALYSIS APPROACH (apply for each unique requirement found):\n"
         "1. First determine: Is this requirement already covered by ISO 13485?\n"
         "   If YES → skip it (not a delta item).\n"
@@ -1745,8 +1804,48 @@ def _parse_json_from_response(text: str) -> list | dict | None:
     return None
 
 
+_CONF_WORDS = {"high": 0.9, "medium": 0.6, "moderate": 0.6, "low": 0.3}
+
+
+def _safe_conf(value, default: float = 0.5) -> float:
+    """Confidence from model output as a float in [0, 1].
+
+    The model does not always follow the schema: "high", "85%", null, a list.
+    ``float()`` on such a value raised inside a batch and aborted the whole
+    analysis.  Numbers (and numeric strings, "85%" → 0.85) are clamped to
+    0–1; "high" / "medium" / "low" map to 0.9 / 0.6 / 0.3; anything else
+    gives ``default``.
+    """
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _CONF_WORDS:
+            return _CONF_WORDS[text]
+        is_percent = text.endswith("%")
+        try:
+            num = float(text[:-1]) / 100.0 if is_percent else float(text)
+        except ValueError:
+            return default
+    else:
+        is_percent = False
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+    if num != num:  # NaN
+        return default
+    # 85 / "85" is a percentage like "85%" (a value in (1, 100] cannot be a
+    # fraction); only what is above 100 is clamped.
+    if 1.0 < num <= 100.0 and not is_percent:
+        num /= 100.0
+    return min(1.0, max(0.0, num))
+
+
 def _parse_status(status_str: str) -> MappingStatus:
-    """Parse a status string into MappingStatus enum."""
+    """Parse a status string into MappingStatus enum (non-strings → NOT_ANALYZED)."""
+    if not isinstance(status_str, str):
+        return MappingStatus.NOT_ANALYZED
     status_map = {
         "full": MappingStatus.FULL,
         "partial": MappingStatus.PARTIAL,

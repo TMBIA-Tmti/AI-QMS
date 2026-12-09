@@ -2,7 +2,7 @@
 AI-QMS — Phase 4: Remediation Suggestions
 ==========================================
 
-LLM call #3 — Only invoked when gaps are found (verdict != full_compliance).
+LLM call #3 — Only invoked for findings (verdict partial / non-compliance).
 
 The LLM receives:
   - The gap analysis results (what's missing/inadequate)
@@ -12,7 +12,12 @@ The LLM receives:
 Output: Specific remediation suggestions citing regulation text,
         with priority and actionable steps.
 
-SKIPPED when verdict == full_compliance (no gaps to fix).
+SKIPPED (no model call) for every verdict in ``Verdict.LLM_SKIP``:
+  - full_compliance   → no gaps to fix;
+  - insufficient_data → there is no finding to fix; the row gets a short
+                        localized note telling the user what to do instead
+                        (provide the document / re-run the analysis);
+  - not_applicable    → nothing to do; a short note says so.
 """
 
 from __future__ import annotations
@@ -20,7 +25,14 @@ from __future__ import annotations
 import json
 import re
 import time
+from typing import Optional
 
+from src.analysis.checklist_verifier import (
+    _clause_key_map,
+    _lookup_clause_id,
+    _match_clause_key,
+)
+from src.analysis.risk_matrix import EvidenceStatus, Verdict, VerdictBasis
 from src.analysis.state import (
     Phase,
     PhaseStatus,
@@ -29,6 +41,7 @@ from src.analysis.state import (
     RowState,
     PipelineState,
 )
+from src.llm_providers import is_llm_error_response
 
 
 __all__ = [
@@ -56,6 +69,57 @@ def _lang_key(lang: str) -> str:
     if lang.startswith("en"):
         return "en"
     return "en"
+
+
+# ============================================================
+# Notes for rows that are not findings (no model call)
+# ============================================================
+
+# Keyed by verdict_basis for "insufficient_data" rows (fallback: "default"),
+# plus one note for "not_applicable".  Shown in place of a remediation
+# suggestion: an unassessed row has no finding, so there is nothing to "fix" —
+# the user is told what to do to obtain a judgement.
+_UNASSESSED_NOTES: dict[str, dict[str, str]] = {
+    "zh": {
+        VerdictBasis.NO_CONTENT: "資料不足：文件不存在、已作廢或內容為空，無法判定。請上傳或更新此文件的有效版本後重新分析。",
+        VerdictBasis.CONVERSION_LOSS: "資料不足：文件轉檔後內容大量遺失，缺少證據不代表不符合。請上傳可正確轉換的檔案（例如原始文字版 Word／PDF），再重新分析此條款。",
+        VerdictBasis.BLANK_TEMPLATE: "資料不足：文件為空白表單／範本，沒有可供判定的填寫內容。請提供規定此要求的程序文件或已填寫的紀錄，再重新分析。",
+        VerdictBasis.ANALYSIS_FAILED: "資料不足：模型呼叫或回應解析失敗，此條款未能判定。請確認模型連線正常後重新執行此列的分析。",
+        "default": "資料不足：此條款未經模型分析，無法判定。請重新執行此列的分析。",
+        Verdict.NOT_APPLICABLE: "不適用：文件已明載此條款不適用（排除聲明已於內文核對），無需改善行動。請確認品質手冊（4.2.2）已記載排除理由。",
+    },
+    "en": {
+        VerdictBasis.NO_CONTENT: "Insufficient data: the document is missing, obsolete or empty, so this clause cannot be judged. Upload or update a valid version of the document and re-run the analysis.",
+        VerdictBasis.CONVERSION_LOSS: "Insufficient data: most of the document was lost in conversion; missing evidence does not prove non-compliance. Upload a file that converts correctly (e.g. the original text-based Word/PDF) and re-run the analysis for this clause.",
+        VerdictBasis.BLANK_TEMPLATE: "Insufficient data: the document is a blank form/template with no filled-in content to judge. Provide the procedure that defines this requirement or a completed record, then re-run the analysis.",
+        VerdictBasis.ANALYSIS_FAILED: "Insufficient data: the model call or response parsing failed, so this clause was not judged. Check the model connection and re-run the analysis for this row.",
+        "default": "Insufficient data: this clause was not analysed by the model, so it cannot be judged. Re-run the analysis for this row.",
+        Verdict.NOT_APPLICABLE: "Not applicable: the document states that this clause does not apply (exclusion statement verified in the text). No remediation is needed; make sure the quality manual (4.2.2) records the justification.",
+    },
+    "ja": {
+        VerdictBasis.NO_CONTENT: "データ不足：文書が存在しない、廃止済み、または内容が空のため、この条項は判定できません。有効な版の文書をアップロード／更新してから再分析してください。",
+        VerdictBasis.CONVERSION_LOSS: "データ不足：変換時に文書内容の大部分が失われました。証拠の欠如は不適合を意味しません。正しく変換できるファイル（元のテキスト形式の Word／PDF など）をアップロードし、この条項を再分析してください。",
+        VerdictBasis.BLANK_TEMPLATE: "データ不足：文書は未記入の様式／テンプレートで、判定できる記入内容がありません。この要求事項を定める手順書または記入済みの記録を提供し、再分析してください。",
+        VerdictBasis.ANALYSIS_FAILED: "データ不足：モデル呼び出しまたは応答の解析に失敗したため、この条項は判定されていません。モデルの接続を確認し、この行の分析を再実行してください。",
+        "default": "データ不足：この条項はモデルで分析されておらず、判定できません。この行の分析を再実行してください。",
+        Verdict.NOT_APPLICABLE: "適用外：文書にこの条項が適用外である旨が明記されています（除外記述を本文で確認済み）。是正処置は不要です。品質マニュアル（4.2.2）に除外の正当性が記載されていることを確認してください。",
+    },
+}
+
+
+def _unassessed_note(row_state: RowState, lk: str) -> Optional[str]:
+    """Localized note for an insufficient-data / not-applicable row, else None."""
+    notes = _UNASSESSED_NOTES.get(lk, _UNASSESSED_NOTES["en"])
+    if row_state.verdict == Verdict.NOT_APPLICABLE:
+        return notes[Verdict.NOT_APPLICABLE]
+    if row_state.verdict == Verdict.INSUFFICIENT_DATA:
+        return notes.get(row_state.verdict_basis or "", notes["default"])
+    return None
+
+
+def _is_unassessed_item(item: EvidenceItem) -> bool:
+    """True for a filler item the gap scan never judged (not "missing")."""
+    return (not item.found) and item.analysis_status in EvidenceStatus.UNASSESSED
 
 
 _SYSTEM_PROMPTS: dict[str, str] = {
@@ -238,6 +302,7 @@ _GAP_SECTION_HEADERS: dict[str, dict[str, str]] = {
         "unknown": "未知",
         "none_explained": "未說明",
         "empty_notice": "（無具體差距項目，但整體判定為非完全符合）",
+        "not_analyzed": "\n### 未分析的項目（模型未判定，不代表缺少證據，請勿針對其提出改善）",
     },
     "en": {
         "not_found": "### Evidence Items Not Found",
@@ -251,6 +316,7 @@ _GAP_SECTION_HEADERS: dict[str, dict[str, str]] = {
         "unknown": "Unknown",
         "none_explained": "Not explained",
         "empty_notice": "(No specific gap items, but overall verdict is not full compliance)",
+        "not_analyzed": "\n### Items Not Analysed (never judged by the model — not missing evidence; do not write remediation for them)",
     },
     "ja": {
         "not_found": "### 見つからなかった証拠項目",
@@ -264,6 +330,7 @@ _GAP_SECTION_HEADERS: dict[str, dict[str, str]] = {
         "unknown": "不明",
         "none_explained": "説明なし",
         "empty_notice": "（具体的なギャップ項目はないが、全体判定は完全適合ではない）",
+        "not_analyzed": "\n### 未分析の項目（モデルが判定しておらず、証拠の欠如ではありません。改善提案の対象にしないこと）",
     },
 }
 
@@ -278,8 +345,13 @@ def _build_gap_analysis_section(
     h = _GAP_SECTION_HEADERS[lk]
     parts = []
 
-    # Group by status
-    not_found = [e for e in evidence_items if not e.found]
+    # Group by status.  Filler items the gap scan never judged are NOT "not
+    # found" — they are listed separately so the model does not write a fix
+    # for evidence nobody looked for.
+    not_found = [
+        e for e in evidence_items if not e.found and not _is_unassessed_item(e)
+    ]
+    not_analyzed = [e for e in evidence_items if _is_unassessed_item(e)]
     inadequate = [e for e in evidence_items if e.found and e.is_inadequate]
     outdated = [e for e in evidence_items if e.found and e.is_outdated]
 
@@ -289,6 +361,11 @@ def _build_gap_analysis_section(
             parts.append(
                 f"- **{item.evidence_name}**\n  {h['reason']}: {item.llm_reasoning or h['none_explained']}"
             )
+
+    if not_analyzed:
+        parts.append(h["not_analyzed"])
+        for item in not_analyzed:
+            parts.append(f"- **{item.evidence_name}**")
 
     if inadequate:
         parts.append(h["inadequate"])
@@ -318,6 +395,12 @@ def _get_regulation_text(clause_id: str, standard: str) -> str:
     return get_regulation_text(clause_id, standard, context_chars=800)
 
 
+def _suggestion_count(remediation: dict) -> int:
+    """Number of suggestions (a non-list "suggestions" counts as none)."""
+    suggestions = remediation.get("suggestions")
+    return len(suggestions) if isinstance(suggestions, list) else 0
+
+
 def _parse_remediation_response(response_text: str) -> dict:
     """Parse LLM remediation response JSON."""
     json_str = response_text.strip()
@@ -338,9 +421,12 @@ def _parse_remediation_response(response_text: str) -> dict:
 
     try:
         data = json.loads(json_str)
-        return data.get("remediation", {})
     except (json.JSONDecodeError, KeyError):
         return {}
+    # A wrong-typed reply (bare list, "remediation" not an object) is a parse
+    # failure (→ parse_warning), not an AttributeError that fails the phase.
+    remediation = data.get("remediation") if isinstance(data, dict) else None
+    return remediation if isinstance(remediation, dict) else {}
 
 
 # ============================================================
@@ -359,8 +445,10 @@ def run_remediation_row(
 ) -> PhaseResult:
     """Execute Phase 4 remediation suggestions for a single row.
 
-    SKIPPED when:
+    SKIPPED (no model call) when:
     - verdict == "full_compliance" (no gaps)
+    - verdict is "insufficient_data" / "not_applicable" (no finding — the row
+      gets a localized note in ``remediation_suggestion`` instead)
     - No evidence items from earlier phases
 
     Args:
@@ -411,9 +499,23 @@ def run_remediation_row(
 
     try:
         # Skip if fully compliant — no remediation needed
-        if row_state.verdict == "full_compliance":
+        if row_state.verdict == Verdict.FULL_COMPLIANCE:
             phase_result.status = PhaseStatus.SKIPPED.value
             phase_result.output = {"reason": _reason_full_compliance}
+            phase_result.completed_at = time.time()
+            return phase_result
+
+        # Insufficient data / not applicable: no finding, so no "fix" and no
+        # model call — the row gets a short note on what to do instead.
+        if row_state.verdict in Verdict.LLM_SKIP:
+            note = _unassessed_note(row_state, lk) or ""
+            row_state.remediation_suggestion = note
+            phase_result.status = PhaseStatus.SKIPPED.value
+            phase_result.output = {
+                "reason": note,
+                "verdict": row_state.verdict,
+                "verdict_basis": row_state.verdict_basis,
+            }
             phase_result.completed_at = time.time()
             return phase_result
 
@@ -431,7 +533,9 @@ def run_remediation_row(
         if max_tokens == 0:
             gap_count = sum(
                 1 for e in evidence_items
-                if not e.found or e.is_inadequate or e.is_outdated
+                if (not e.found and not _is_unassessed_item(e))
+                or e.is_inadequate
+                or e.is_outdated
             )
             max_tokens = max(8192, min(16384, gap_count * 2000 + 4096))
 
@@ -441,7 +545,7 @@ def run_remediation_row(
         )
 
         # Get regulation text for citation
-        regulation_text = _get_regulation_text(row_state.clause_id, row_state.standard)
+        regulation_text = _get_regulation_text(_lookup_clause_id(row_state), row_state.standard)
 
         # Import risk display for context
         from src.analysis.risk_matrix import RISK_LEVEL_DISPLAY
@@ -486,24 +590,19 @@ def run_remediation_row(
             stream=False,
         )
 
-        response_text = response.get("content", "")
-        usage = response.get("usage", {})
+        response_text = (response or {}).get("content", "") or ""
+        usage = (response or {}).get("usage", {}) or {}
 
-        # Detect LLM error responses
-        if (
-            not response_text
-            or response_text.startswith("[ERROR]")
-            or response.get("all_failed")
-        ):
+        # Detect LLM error responses (None / all_failed / "[ERROR]…" / empty)
+        if is_llm_error_response(response):
             error_detail = response_text[:200] if response_text else _llm_empty_msg
             phase_result.status = PhaseStatus.FAILED.value
             phase_result.error = f"{_llm_call_failed}: {error_detail}"
             phase_result.completed_at = time.time()
             return phase_result
 
-        # Track budget
-        budget.record_usage(usage)
-        state.update_budget(budget)
+        # Track budget (atomic: documents run in parallel threads)
+        state.record_llm_usage(usage)
 
         # Parse remediation
         remediation = _parse_remediation_response(response_text)
@@ -540,7 +639,7 @@ def run_remediation_row(
             phase_result.status = PhaseStatus.COMPLETED.value
             phase_result.output = {
                 "remediation": remediation,
-                "suggestion_count": len(remediation.get("suggestions", [])),
+                "suggestion_count": _suggestion_count(remediation),
                 "priority": remediation.get("priority", "medium"),
             }
         else:
@@ -627,12 +726,12 @@ _DOC_REMEDIATION_USER_TEMPLATES: dict[str, str] = {
 
 ## 回答格式
 
-請以 JSON 格式回答，按條款編號分組：
+請以 JSON 格式回答，按條款編號分組；key 必須是上方「條款 X.X」的編號本身（例如 "{example_clause_id}"），不要加上標題或其他文字：
 
 ```json
 {{
   "clause_results": {{
-    "條款編號": {{
+    "{example_clause_id}": {{
       "remediation": {{
         "summary": "改善方向總述（一句話）",
         "priority": "high" | "medium" | "low",
@@ -663,12 +762,12 @@ Provide improvement recommendations for the gaps in the following {clause_count}
 
 ## Response Format
 
-Respond in JSON format, grouped by clause ID:
+Respond in JSON format, grouped by clause ID; each key must be the bare clause number from the "Clause X.X" headings above (e.g. "{example_clause_id}"), without a title or other text:
 
 ```json
 {{
   "clause_results": {{
-    "clause_id": {{
+    "{example_clause_id}": {{
       "remediation": {{
         "summary": "Overall improvement direction (one sentence)",
         "priority": "high" | "medium" | "low",
@@ -699,12 +798,12 @@ Respond in JSON format, grouped by clause ID:
 
 ## 回答形式
 
-条項番号ごとにグループ化してJSON形式で回答してください：
+条項番号ごとにグループ化してJSON形式で回答してください。キーは上記「条項 X.X」の番号そのもの（例："{example_clause_id}"）とし、タイトルなどは付けないでください：
 
 ```json
 {{
   "clause_results": {{
-    "条項番号": {{
+    "{example_clause_id}": {{
       "remediation": {{
         "summary": "改善方向の概要（一文）",
         "priority": "high" | "medium" | "low",
@@ -753,9 +852,21 @@ def _parse_doc_remediation_response(
         json_str = json_str[start:end].strip()
 
     result: dict[str, dict] = {}
+    # Keys are matched to the rows' clause ids exactly first, then with the
+    # same normalisation as Phase 2 ("Clause 7.3.4", "7.3.4 — Title" → 7.3.4);
+    # an exact key wins over a fuzzy one, and the first fuzzy one over later ones.
+    key_map = _clause_key_map(rows)
+    row_clause_ids = {row.clause_id for row in rows}
+    exact: set[str] = set()
 
     try:
         data = json.loads(json_str)
+    except (json.JSONDecodeError, KeyError, TypeError):
+        data = None
+    # A wrong-typed reply (e.g. a bare JSON list) is a parse failure for this
+    # document's rows (they get {} below), not an AttributeError.
+    clause_results = None
+    if isinstance(data, dict):
         # Try multiple common top-level key names LLMs use
         clause_results = (
             data.get("clause_results")
@@ -764,16 +875,22 @@ def _parse_doc_remediation_response(
             or data.get("remediation_results")
             or {}
         )
-        if isinstance(clause_results, dict):
-            for clause_id, clause_data in clause_results.items():
-                if isinstance(clause_data, dict):
-                    # Accept nested {"remediation": {...}} or flat remediation dict
-                    rem = clause_data.get("remediation") or clause_data
-                    if isinstance(rem, dict) and ("summary" in rem or "suggestions" in rem):
-                        result[clause_id] = rem
-
-    except (json.JSONDecodeError, KeyError, TypeError):
-        pass
+    if isinstance(clause_results, dict):
+        for clause_id, clause_data in clause_results.items():
+            if not isinstance(clause_data, dict):
+                continue
+            # Accept nested {"remediation": {...}} or flat remediation dict
+            rem = clause_data.get("remediation") or clause_data
+            if not (isinstance(rem, dict) and ("summary" in rem or "suggestions" in rem)):
+                continue
+            canonical = _match_clause_key(clause_id, row_clause_ids, key_map)
+            if canonical is None:
+                result[clause_id] = rem  # unmatched — kept, as before
+            elif canonical == clause_id:
+                result[canonical] = rem
+                exact.add(canonical)
+            elif canonical not in exact and not result.get(canonical):
+                result[canonical] = rem  # first non-empty fuzzy entry kept
 
     # Ensure all clauses have entries
     for row in rows:
@@ -802,7 +919,9 @@ def run_remediation_document(
     """Execute Phase 4 remediation for ALL clauses of one document.
 
     ONE LLM call covers all clauses this document maps to.
-    SKIPPED for rows where verdict == 'full_compliance'.
+    Rows whose verdict is in ``Verdict.LLM_SKIP`` are left out of the call:
+    full compliance needs nothing; insufficient data / not applicable rows get
+    a localized note (``remediation_suggestion``) instead of a fix.
 
     Args:
         doc_id: Document ID
@@ -871,13 +990,31 @@ def run_remediation_document(
         ),
     }[lk]
 
+    _reason_nothing_to_fix = {
+        "zh": "沒有需要改善建議的條款（完全符合／不適用／資料不足）",
+        "en": "No clause needs remediation (full compliance / not applicable / insufficient data)",
+        "ja": "改善提案が必要な条項はありません（完全適合／適用外／データ不足）",
+    }[lk]
+
     try:
-        # Filter rows that need remediation (not fully compliant)
-        rows_needing_remediation = [r for r in rows if r.verdict != "full_compliance"]
+        # Only findings (partial / non-compliance) get a model-written fix.
+        # Verdict.LLM_SKIP rows: full compliance needs nothing; insufficient
+        # data / not applicable have no finding — they get a short localized
+        # note instead, without calling the model.
+        unassessed_notes: dict[str, str] = {}
+        for r in rows:
+            if r.verdict in Verdict.LLM_SKIP and r.verdict != Verdict.FULL_COMPLIANCE:
+                note = _unassessed_note(r, lk) or ""
+                r.remediation_suggestion = note
+                unassessed_notes[r.clause_id] = note
+        rows_needing_remediation = [r for r in rows if r.verdict not in Verdict.LLM_SKIP]
 
         if not rows_needing_remediation:
             phase_result.status = PhaseStatus.SKIPPED.value
-            phase_result.output = {"reason": _reason_all_compliant}
+            phase_result.output = {
+                "reason": _reason_nothing_to_fix if unassessed_notes else _reason_all_compliant,
+                "unassessed_notes": unassessed_notes,
+            }
             phase_result.completed_at = time.time()
             return phase_result
 
@@ -887,7 +1024,9 @@ def run_remediation_document(
             total_gap_items = sum(
                 sum(
                     1 for e in [EvidenceItem.from_dict(ei) for ei in row.evidence_items]
-                    if not e.found or e.is_inadequate or e.is_outdated
+                    if (not e.found and not _is_unassessed_item(e))
+                    or e.is_inadequate
+                    or e.is_outdated
                 )
                 for row in rows_needing_remediation
             )
@@ -906,7 +1045,7 @@ def run_remediation_document(
             gap_section = _build_gap_analysis_section(
                 evidence_items, row.verdict or "", lang=lang
             )
-            regulation_text = _get_regulation_text(row.clause_id, row.standard)
+            regulation_text = _get_regulation_text(_lookup_clause_id(row), row.standard)
             risk_display = RISK_LEVEL_DISPLAY.get(row.risk_level or "", {})
             risk_label = risk_display.get(
                 label_key,
@@ -934,6 +1073,7 @@ def run_remediation_document(
             doc_id=doc_id,
             doc_title=doc_title,
             clauses_gap_section=clauses_gap_section,
+            example_clause_id=rows_needing_remediation[0].clause_id,
         )
 
         messages = [
@@ -972,15 +1112,11 @@ def run_remediation_document(
             stream=False,
         )
 
-        response_text = response.get("content", "")
-        usage = response.get("usage", {})
+        response_text = (response or {}).get("content", "") or ""
+        usage = (response or {}).get("usage", {}) or {}
 
-        # Detect LLM error responses
-        if (
-            not response_text
-            or response_text.startswith("[ERROR]")
-            or response.get("all_failed")
-        ):
+        # Detect LLM error responses (None / all_failed / "[ERROR]…" / empty)
+        if is_llm_error_response(response):
             error_detail = response_text[:200] if response_text else _llm_empty_msg
             phase_result.status = PhaseStatus.FAILED.value
             phase_result.error = f"{_llm_call_failed}: {error_detail}"
@@ -996,9 +1132,8 @@ def run_remediation_document(
             )
             return phase_result
 
-        # Track budget
-        budget.record_usage(usage)
-        state.update_budget(budget)
+        # Track budget (atomic: documents run in parallel threads)
+        state.record_llm_usage(usage)
 
         # Parse per-clause remediation results
         clause_remediation = _parse_doc_remediation_response(
@@ -1024,9 +1159,39 @@ def run_remediation_document(
                 elif isinstance(_rc, list):
                     _rc = "\n".join(str(x) for x in _rc)
                 row.remediation_regulation_cite = str(_rc) if _rc else ""
-                total_suggestions += len(remediation.get("suggestions", []))
+                total_suggestions += _suggestion_count(remediation)
 
-        phase_result.status = PhaseStatus.COMPLETED.value
+        # A row needing a fix that the "successful" reply gave nothing for
+        # must say so (it used to be COMPLETED with no suggestion and no
+        # warning).  ``row_results`` has the same shape as Phase 5's; the
+        # pipeline turns it into each row's own result.
+        _no_suggestion = {
+            "zh": "模型回覆中沒有條款 {clause_id} 的改善建議（回覆無法對應到此條款）",
+            "en": "The model's reply contained no remediation suggestion for clause {clause_id} (nothing in the reply could be matched to it)",
+            "ja": "モデルの応答に条項 {clause_id} の改善提案が含まれていませんでした（応答をこの条項に対応付けできません）",
+        }[lk]
+        row_results: dict[str, dict] = {}
+        missing_clause_ids: list[str] = []
+        for row in rows_needing_remediation:
+            if clause_remediation.get(row.clause_id):
+                row_results[row.row_id] = {"status": "completed", "error": None}
+            else:
+                missing_clause_ids.append(row.clause_id)
+                row_results[row.row_id] = {
+                    "status": "failed",
+                    "error": _no_suggestion.format(clause_id=row.clause_id),
+                }
+
+        if len(missing_clause_ids) == len(rows_needing_remediation):
+            # Nothing in the reply could be used for any clause.
+            phase_result.status = PhaseStatus.FAILED.value
+            phase_result.error = {
+                "zh": "模型回覆無法解析或對應到任何條款，未產生改善建議",
+                "en": "The model's reply could not be parsed or matched to any clause; no remediation suggestion was produced",
+                "ja": "モデルの応答を解析できないか、どの条項にも対応付けできなかったため、改善提案は生成されませんでした",
+            }[lk]
+        else:
+            phase_result.status = PhaseStatus.COMPLETED.value
         # Store per-clause remediation summaries for recovery via to_flat_rows fallback
         clause_summary = {
             cid: {"summary": rd.get("summary",""), "regulation_citation": rd.get("regulation_citation","")}
@@ -1039,6 +1204,9 @@ def run_remediation_document(
             "skipped_count": len(rows) - len(rows_needing_remediation),
             "total_suggestions": total_suggestions,
             "clause_remediation": clause_summary,
+            "unassessed_notes": unassessed_notes,
+            "row_results": row_results,
+            "missing_clause_ids": missing_clause_ids,
         }
         phase_result.llm_usage = usage
         phase_result.llm_model = response.get("model", model)
@@ -1085,7 +1253,7 @@ def run_remediation_document(
             _r_details.append(
                 {
                     "clause_id": row.clause_id,
-                    "suggestion": rem.get("summary", "")[:300],
+                    "suggestion": str(rem.get("summary") or "")[:300],
                     "regulation": rem.get("regulation_citation", ""),
                 }
             )
@@ -1096,7 +1264,12 @@ def run_remediation_document(
                 f"For document \"{doc_title}\" ({doc_id}), please provide specific "
                 f"improvement recommendations and regulatory citations for the "
                 f"{len(rows_needing_remediation)} non-fully-compliant clauses."
-                + (f" ({_skipped} fully-compliant clauses skipped.)" if _skipped else "")
+                + (
+                    f" ({_skipped} clauses without a finding skipped — full compliance, "
+                    f"not applicable or insufficient data.)"
+                    if _skipped
+                    else ""
+                )
             )
             _answer_summary = (
                 f"Generated {total_suggestions} improvement recommendations covering "
@@ -1106,7 +1279,11 @@ def run_remediation_document(
             _question_summary = (
                 f"文書「{doc_title}」({doc_id}) 内の{len(rows_needing_remediation)}個の"
                 "完全適合ではない条項について、具体的な改善提案と規制引用を提供してください。"
-                + (f"（{_skipped}個の完全適合条項はスキップ）" if _skipped else "")
+                + (
+                    f"（指摘事項のない{_skipped}個の条項はスキップ：完全適合／適用外／データ不足）"
+                    if _skipped
+                    else ""
+                )
             )
             _answer_summary = (
                 f"{len(rows_needing_remediation)}個の条項を対象に、"
@@ -1116,7 +1293,11 @@ def run_remediation_document(
             _question_summary = (
                 f"針對文件「{doc_title}」({doc_id}) 中 {len(rows_needing_remediation)} 個"
                 f"未完全符合的條款，請提供具體的改善建議與法規引用。"
-                + (f"（{_skipped} 個已完全符合的條款已跳過）" if _skipped else "")
+                + (
+                    f"（{_skipped} 個無缺失的條款已跳過：完全符合／不適用／資料不足）"
+                    if _skipped
+                    else ""
+                )
             )
             _answer_summary = (
                 f"已產生 {total_suggestions} 條改善建議，涵蓋 {len(rows_needing_remediation)} 個條款。"

@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.utils.auth_store import (  # noqa: E402
+    AuthStoreCorruptError,
     DEFAULT_ROLE,
     VALID_ROLES,
     load_users,
@@ -65,5 +66,18 @@ def main() -> int:
     return 0
 
 
+def _cli() -> int:
+    try:
+        return main()
+    except AuthStoreCorruptError:
+        # Never show the file content; load_users() already logged the path.
+        print(
+            "ERROR: the accounts file cannot be read; restore it from a backup "
+            "or re-create the users.",
+            file=sys.stderr,
+        )
+        return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_cli())

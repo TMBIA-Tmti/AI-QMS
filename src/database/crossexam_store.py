@@ -159,7 +159,9 @@ class CrossExamStore:
     def __init__(self, store_file: str = DEFAULT_PATH):
         self.store_file = Path(store_file)
         self.store_file.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        # Re-entrant: _load_store may set a corrupt file aside while a
+        # writer (save_record / delete_record) already holds the lock.
+        self._lock = threading.RLock()
 
         if not self.store_file.exists():
             self._init_store()
@@ -174,16 +176,60 @@ class CrossExamStore:
             },
         )
 
+    def _read_store_file(self) -> dict:
+        """Parse the store file; ValueError when it is not a valid store."""
+        with open(self.store_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise ValueError("not a cross-exam store (no 'records' list)")
+        return data
+
     def _load_store(self) -> dict:
-        """Load store data from disk."""
+        """Load store data from disk.
+
+        A file that exists but cannot be parsed is moved aside to
+        ``<name>.corrupt-<timestamp>`` (and logged) before an empty store is
+        used: returning an empty store silently let the next save_record
+        overwrite the whole history with a single record.
+        """
         try:
-            with open(self.store_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, FileNotFoundError):
-            return {
-                "records": [],
-                "meta": {"created_at": datetime.now().isoformat(), "version": 1},
-            }
+            return self._read_store_file()
+        except FileNotFoundError:
+            pass
+        except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError / bad shape
+            with self._lock:
+                try:
+                    # Re-check under the lock: another thread may already
+                    # have set the file aside and written a fresh store.
+                    return self._read_store_file()
+                except FileNotFoundError:
+                    pass
+                except ValueError:
+                    aside = self.store_file.with_name(
+                        f"{self.store_file.name}.corrupt-"
+                        f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+                    )
+                    try:
+                        self.store_file.replace(aside)
+                        logger.error(
+                            "Cross-exam store %s is corrupt (%s); moved it to %s "
+                            "and started an empty store",
+                            self.store_file, exc, aside,
+                        )
+                    except FileNotFoundError:
+                        pass
+                    except OSError as move_err:
+                        # Could not set it aside: refuse to go on, otherwise
+                        # the next save would overwrite the unreadable history.
+                        logger.error(
+                            "Cross-exam store %s is corrupt (%s) and could not be "
+                            "moved aside: %s", self.store_file, exc, move_err,
+                        )
+                        raise
+        return {
+            "records": [],
+            "meta": {"created_at": datetime.now().isoformat(), "version": 1},
+        }
 
     def _save_store(self, data: dict) -> None:
         """Save store data atomically."""

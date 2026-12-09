@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 import re
+from typing import Optional
 
 
 def _build_clause_map() -> dict[str, frozenset[str]]:
@@ -66,19 +67,60 @@ _BROAD_QMS_TERMS: frozenset[str] = frozenset({
 })
 
 
+def _term_pattern(term: str) -> str:
+    """Regex for one ASCII keyword.
+
+    A plain substring test let "udi" match "audit" / "studies" and "capa"
+    match "capacity", so almost every section became QMS_RELEVANT.  Every
+    ASCII term must now start a word.  Short terms (acronyms such as qms,
+    udi, capa, dhf, psur) must also END the word (an optional plural "s"
+    aside); longer terms may be followed by more letters, because the
+    keyword lists use stems on purpose ("outsourc", "organiz", "calibrat")
+    and inflections ("records", "processes") should still count.
+    """
+    escaped = re.escape(term)
+    if len(term) <= 4:
+        return rf"\b{escaped}s?\b"
+    return rf"\b{escaped}"
+
+
+def _compile_terms(terms) -> tuple[Optional[re.Pattern], tuple[str, ...]]:
+    """(regex for the ASCII terms, substrings for the CJK terms)."""
+    ascii_terms = sorted({t for t in terms if t.isascii()}, key=len, reverse=True)
+    other_terms = tuple(sorted({t for t in terms if not t.isascii()}))
+    pattern = (
+        re.compile("|".join(_term_pattern(t) for t in ascii_terms))
+        if ascii_terms
+        else None
+    )
+    return pattern, other_terms
+
+
+def _matches(lower_text: str, compiled: tuple[Optional[re.Pattern], tuple[str, ...]]) -> bool:
+    pattern, other_terms = compiled
+    if pattern is not None and pattern.search(lower_text):
+        return True
+    # CJK text has no word boundaries: substring matching stays correct there.
+    return any(term in lower_text for term in other_terms)
+
+
+_CLAUSE_MATCHERS = {cid: _compile_terms(kws) for cid, kws in _CLAUSE_MAP.items()}
+_BROAD_MATCHER = _compile_terms(_BROAD_QMS_TERMS)
+
+
 def _score_section(text: str) -> tuple[int, list[str]]:
     """Return (total_score, matched_clause_ids) for a markdown text block."""
     lower = text.lower()
     matched_clauses: list[str] = []
     score = 0
 
-    for clause_id, keywords in _CLAUSE_MAP.items():
-        if any(kw in lower for kw in keywords):
+    for clause_id, matcher in _CLAUSE_MATCHERS.items():
+        if _matches(lower, matcher):
             matched_clauses.append(clause_id)
             score += 1
 
     # Broad terms add 1 collectively (prevents over-counting)
-    if any(term in lower for term in _BROAD_QMS_TERMS):
+    if _matches(lower, _BROAD_MATCHER):
         score += 1
 
     return score, matched_clauses
@@ -134,8 +176,17 @@ def annotate_qms_sections(
     if not markdown or not markdown.strip():
         return markdown
 
+    # The file header block ends at the first "\n---\n"; it is kept verbatim
+    # and the index goes right after it.  Only the text AFTER it is split and
+    # annotated — splitting the whole document repeated the header in the
+    # output (once verbatim, once as an annotated section).
+    sep = "\n---\n"
+    sep_pos = markdown.find(sep)
+    file_header = markdown[: sep_pos + len(sep)] if sep_pos != -1 else ""
+    content = markdown[sep_pos + len(sep):] if sep_pos != -1 else markdown
+
     try:
-        sections = _split_by_headers(markdown)
+        sections = _split_by_headers(content)
     except Exception:
         return markdown
 
@@ -183,10 +234,6 @@ def annotate_qms_sections(
         index_block = ""
 
     # Insert index after the file header block (ends at first "\n---\n")
-    sep = "\n---\n"
-    sep_pos = markdown.find(sep)
-    if sep_pos != -1:
-        file_header = markdown[: sep_pos + len(sep)]
+    if file_header:
         return file_header + "\n" + index_block + body_md
-    else:
-        return index_block + body_md
+    return index_block + body_md

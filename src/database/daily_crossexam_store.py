@@ -54,6 +54,7 @@ class DailySamplingRecord:
         cross_validation: dict | None = None,
         deviation_detected: bool = False,
         deviation_details: str = "",
+        failed_doc_ids: list[str] | None = None,
     ):
         self.record_id = record_id or str(uuid.uuid4())[:12]
         self.date = date or datetime.now().strftime("%Y-%m-%d")
@@ -83,6 +84,9 @@ class DailySamplingRecord:
         self.cross_validation = cross_validation or {}
         self.deviation_detected = deviation_detected
         self.deviation_details = deviation_details
+        # Documents whose QA audit failed: a non-empty list means the sample
+        # is partial (old records have no such field and read as complete).
+        self.failed_doc_ids = list(failed_doc_ids) if isinstance(failed_doc_ids, list) else []
 
     def to_dict(self) -> dict:
         return {
@@ -114,6 +118,7 @@ class DailySamplingRecord:
             "cross_validation": self.cross_validation,
             "deviation_detected": self.deviation_detected,
             "deviation_details": self.deviation_details,
+            "failed_doc_ids": self.failed_doc_ids,
         }
 
     @classmethod
@@ -177,7 +182,9 @@ class DailyCrossExamStore:
     def __init__(self, store_file: str = DEFAULT_PATH):
         self.store_file = Path(store_file)
         self.store_file.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        # Re-entrant: _load_store may set a corrupt file aside while a
+        # writer (save_record / delete_record) already holds the lock.
+        self._lock = threading.RLock()
 
         if not self.store_file.exists():
             self._init_store()
@@ -191,15 +198,60 @@ class DailyCrossExamStore:
             },
         )
 
+    def _read_store_file(self) -> dict:
+        """Parse the store file; ValueError when it is not a valid store."""
+        with open(self.store_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+            raise ValueError("not a daily cross-exam store (no 'records' list)")
+        return data
+
     def _load_store(self) -> dict:
+        """Load store data from disk.
+
+        A file that exists but cannot be parsed is moved aside to
+        ``<name>.corrupt-<timestamp>`` (and logged) before an empty store is
+        used: returning an empty store silently let the next save_record
+        overwrite every stored record with a single one.
+        """
         try:
-            with open(self.store_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, FileNotFoundError):
-            return {
-                "records": [],
-                "meta": {"created_at": datetime.now().isoformat(), "version": 1},
-            }
+            return self._read_store_file()
+        except FileNotFoundError:
+            pass
+        except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError / bad shape
+            with self._lock:
+                try:
+                    # Re-check under the lock: another thread may already
+                    # have set the file aside and written a fresh store.
+                    return self._read_store_file()
+                except FileNotFoundError:
+                    pass
+                except ValueError:
+                    aside = self.store_file.with_name(
+                        f"{self.store_file.name}.corrupt-"
+                        f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+                    )
+                    try:
+                        self.store_file.replace(aside)
+                        logger.error(
+                            "Daily cross-exam store %s is corrupt (%s); moved it "
+                            "to %s and started an empty store",
+                            self.store_file, exc, aside,
+                        )
+                    except FileNotFoundError:
+                        pass
+                    except OSError as move_err:
+                        # Could not set it aside: refuse to go on, otherwise
+                        # the next save would overwrite the unreadable records.
+                        logger.error(
+                            "Daily cross-exam store %s is corrupt (%s) and could "
+                            "not be moved aside: %s", self.store_file, exc, move_err,
+                        )
+                        raise
+        return {
+            "records": [],
+            "meta": {"created_at": datetime.now().isoformat(), "version": 1},
+        }
 
     def _save_store(self, data: dict) -> None:
         atomic_write_json(self.store_file, data)

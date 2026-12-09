@@ -47,6 +47,7 @@ import logging
 import re
 import time
 import threading
+import weakref
 from collections import defaultdict, deque
 from html import escape
 from pathlib import Path
@@ -54,7 +55,7 @@ from typing import Optional
 
 from src.utils.safe_io import safe_save_binary
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from fastapi.responses import (
     JSONResponse,
@@ -72,6 +73,7 @@ from src.analysis.risk_matrix import (
     Verdict,
     RiskLevel,
     assess_risk,
+    verdict_to_risk,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,8 +86,216 @@ REPORT_STATIC_DIR = Path(__file__).parent.parent.parent / "report_ui"
 # Pipeline state storage directory
 _PIPELINE_DIR = Path("data/analysis_pipeline")
 
-# FastAPI router
-report_router = APIRouter(prefix="/api/report", tags=["report"])
+
+# ============================================================
+# Access control for every /api/report route (developer feedback item 10)
+# ============================================================
+#
+# The router below is created with ``dependencies=[Depends(_require_report_access)]``
+# so EVERY route — present and future — passes one gate before its handler
+# runs.  Handlers must not re-implement the check: the identity the gate
+# resolved is stashed on ``request.state.report_user`` and
+# ``_resolve_authenticated_user()`` returns it from there (no second token
+# validation), so the write handlers keep attributing their audit records.
+#
+# 1. Is login required at all?  ``_report_auth_required()`` is the ONLY place
+#    that decides.  It reads ``src.config.AUTH_ENABLED`` — computed once at
+#    start-up by ``config._auth_effectively_enabled()`` (QMS_AUTH_ENABLED
+#    override, otherwise "at least one account exists"), i.e. the very value
+#    src/chainlit_app/app.py uses to decide whether to install
+#    ``password_auth_callback``.  It is looked up per request (attribute, not
+#    an import-time copy) but deliberately NOT recomputed per request:
+#      * accounts created while the process runs: Chainlit shows no login page
+#        until restart, so demanding a login here would lock every user out of
+#        the report with no way to obtain a session;
+#      * credential store emptied, unreadable or caught mid-write (load_users()
+#        raises AuthStoreCorruptError; config fails closed, i.e. AUTH_ENABLED
+#        stays True at start-up): recomputing could silently switch the report
+#        API to anonymous access while the chat UI still demands login.
+#    One switch for the login page and the API => they can never disagree.
+#    Switch off (no account exists yet, or QMS_AUTH_ENABLED=false): every route
+#    is open and writes are attributed to "anonymous" — the documented
+#    standalone mode, chosen here on purpose, not by accident.
+#
+# 2. Route classes (derived from method + path template by
+#    ``_classify_report_route`` so a new route is classified automatically):
+#
+#    class  | routes                                       | requirement when auth is on
+#    -------+----------------------------------------------+-------------------------------------
+#    page   | GET /page/{run_id}, GET /latest (browser     | login; unauthenticated -> 303 /login
+#           | navigation) and any HTMLResponse route       |
+#    read   | every other GET: JSON data, SSE              | login, any role; unauthenticated ->
+#           | /{run_id}/stream, /static/{filename}, i18n   | 401 {"detail": "Authentication required"}
+#    export | GET .../export/... (hands out the whole      | login + "export" permission
+#           | report, writes a file under data/exports)    |
+#    write  | every POST / PUT / PATCH / DELETE            | login + a write-class permission
+#
+#    Roles/permissions come from config.PERMISSIONS (admin, auditor, editor,
+#    viewer).  Write-class permissions are the ones that change data (upload,
+#    delete, create_capa, close_capa, manage_users): admin, auditor and editor
+#    may use state-changing routes, "viewer" (no permission at all) is
+#    read-only; exports need "export" (viewer has none).  A session whose role
+#    is missing or unknown gets read access only.  Role refused -> 403.  No role
+#    check when the switch is off (there is no verified role to check).
+#
+#    Every 401 carries ``WWW-Authenticate`` and the fixed detail
+#    "Authentication required" (contract with the report page JS, WP-I).  The
+#    page's static assets sit behind the same gate: the login flow never needs
+#    them (/login is Chainlit's SPA, served from Chainlit's own /assets), and a
+#    browser that can open the page already holds the session cookie.  The
+#    EventSource used for /{run_id}/stream sends same-origin cookies, so SSE
+#    works for a logged-in browser without extra headers.
+
+_REPORT_PREFIX = "/api/report"
+
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# Browser-navigation routes: an unauthenticated visitor is redirected to the
+# login page instead of receiving a JSON 401.
+_REPORT_PAGE_PATHS = frozenset(
+    {
+        f"{_REPORT_PREFIX}/page/{{run_id}}",
+        f"{_REPORT_PREFIX}/latest",
+    }
+)
+
+# config.PERMISSIONS entries that change data.  "export" and "view_all_audits"
+# are read-type permissions and do NOT grant access to state-changing routes.
+_WRITE_CLASS_PERMISSIONS = frozenset(
+    {"upload", "delete", "create_capa", "close_capa", "manage_users"}
+)
+_EXPORT_PERMISSION = "export"
+
+_AUTH_REQUIRED_DETAIL = "Authentication required"
+_WWW_AUTHENTICATE = 'Bearer realm="ai-qms-report"'
+
+
+def _report_auth_required() -> bool:
+    """THE switch: does the report API require a logged-in user? (see above)."""
+    from src import config as _cfg
+
+    return bool(_cfg.AUTH_ENABLED)
+
+
+def _classify_report_route(method: str, path: str, response_class=None) -> str:
+    """Access class of a route: ``"page"``, ``"read"``, ``"export"`` or ``"write"``."""
+    if (method or "").upper() in _WRITE_METHODS:
+        return "write"
+    if path in _REPORT_PAGE_PATHS or response_class is HTMLResponse:
+        return "page"
+    if "/export/" in (path or ""):
+        return "export"
+    return "read"
+
+
+def _role_permissions(role: str) -> frozenset:
+    """Permissions ``config.PERMISSIONS`` grants ``role`` (empty for unknown roles)."""
+    from src import config as _cfg
+
+    return frozenset(_cfg.PERMISSIONS.get(role or "", ()) or ())
+
+
+def _role_allows(access_class: str, role: str) -> bool:
+    """Role rule of the table above (only applied while auth is on)."""
+    if access_class == "write":
+        return bool(_role_permissions(role) & _WRITE_CLASS_PERMISSIONS)
+    if access_class == "export":
+        return _EXPORT_PERMISSION in _role_permissions(role)
+    return True
+
+
+def _login_redirect_url(request: Request) -> str:
+    """Chainlit's login page, honouring a reverse-proxy root path."""
+    root = (request.scope.get("root_path") or "").rstrip("/")
+    return f"{root}/login"
+
+
+def _refuse_cross_site_write(request: Request) -> None:
+    """403 for a write whose ``Origin`` is another site than the request's host.
+
+    ``request.json()`` parses a ``text/plain`` body, so a foreign web page can
+    POST here without a CORS preflight (and, with no accounts configured,
+    without any cookie).  A browser always sends ``Origin`` on such a write;
+    requests without the header (curl, scripts, tests) are unaffected.
+    """
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    from urllib.parse import urlsplit
+
+    origin_host = (urlsplit(origin).netloc or "").lower()
+    allowed = {
+        h.strip().lower()
+        for h in (
+            request.headers.get("host", ""),
+            *request.headers.get("x-forwarded-host", "").split(","),
+        )
+        if h.strip()
+    }
+    if origin_host and origin_host in allowed:
+        return
+    logger.warning("Report API %s refused: cross-site Origin", request.method)
+    raise HTTPException(status_code=403, detail="cross-site request refused")
+
+
+async def _require_report_access(request: Request) -> None:
+    """Router-level dependency: authenticate and authorise every request.
+
+    Resolves the caller once, stores ``(user_id, role)`` on
+    ``request.state.report_user`` and enforces the route-class table above.
+    """
+    route = request.scope.get("route")
+    access = _classify_report_route(
+        request.method,
+        getattr(route, "path", "") or request.url.path,
+        getattr(route, "response_class", None),
+    )
+    try:
+        identity = _resolve_authenticated_user(request)
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise  # e.g. 503 when Chainlit's auth module is unavailable
+        if access == "page":
+            raise HTTPException(
+                status_code=303,
+                detail=_AUTH_REQUIRED_DETAIL,
+                headers={"Location": _login_redirect_url(request)},
+            )
+        www_auth = (
+            _WWW_AUTHENTICATE
+            if exc.detail == _AUTH_REQUIRED_DETAIL  # no token at all
+            else f'{_WWW_AUTHENTICATE}, error="invalid_token"'  # bad / expired token
+        )
+        raise HTTPException(
+            status_code=401,
+            detail=_AUTH_REQUIRED_DETAIL,
+            headers={"WWW-Authenticate": www_auth},
+        )
+
+    request.state.report_user = identity
+    _refuse_cross_site_write(request)
+    if _report_auth_required() and not _role_allows(access, identity[1]):
+        logger.warning(
+            "Report API %s %s refused for user '%s' (role '%s', class %s)",
+            request.method,
+            getattr(route, "path", request.url.path),
+            identity[0],
+            identity[1],
+            access,
+        )
+        raise HTTPException(
+            status_code=403, detail="Insufficient permissions for this action"
+        )
+
+
+# FastAPI router — the dependency applies to every route registered on it.
+report_router = APIRouter(
+    prefix=_REPORT_PREFIX,
+    tags=["report"],
+    dependencies=[Depends(_require_report_access)],
+)
 
 # Default language when no user preference is recorded.
 from src.chainlit_app.lang_config import DEFAULT_LANG, display_region as _display_region_fn
@@ -114,9 +324,33 @@ def _phoenix_report_span(name: str, attributes: dict = None):
 # ============================================================
 
 
+# Ids taken from the URL become file names (data/analysis_pipeline/<run_id>.json,
+# <run_id>_interactions.json, daily-audit feedback/<feedback_id>.json).  Starlette
+# keeps "/" out of a path parameter but not "\" — a path separator on Windows —
+# so "..\\..\\x" would leave the directory.  Only this charset is accepted.  It
+# is deliberately wider than the generated "run_<12 hex>" shape: the bundled
+# demo run ("demo") and existing test fixtures ("run_test_*") use other names,
+# and the charset alone already rules out traversal (no dot, no separator).
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,128}")
+# Windows device names: "NUL.json" opens the NUL device, not a file.
+_WINDOWS_DEVICE_RE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.IGNORECASE)
+
+
+def _require_safe_id(value: str, what: str = "id") -> str:
+    """Return ``value`` if it is a safe file-name id, else raise HTTP 400."""
+    if (
+        not isinstance(value, str)
+        or not _SAFE_ID_RE.fullmatch(value)
+        or _WINDOWS_DEVICE_RE.fullmatch(value)
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid {what} format")
+    return value
+
+
 def _load_table_sync(run_id: str) -> ComparisonTable:
     """Synchronous inner loader with retry — call via run_in_executor only."""
     import time as _time
+    _require_safe_id(run_id, "run_id")
     filepath = _PIPELINE_DIR / f"{run_id}.json"
     if not filepath.exists():
         raise FileNotFoundError(run_id)
@@ -132,11 +366,14 @@ def _load_table_sync(run_id: str) -> ComparisonTable:
 
 
 async def _load_table(run_id: str) -> ComparisonTable:
-    """Load a comparison table by run_id. Raises 404/500 if not found/failed."""
+    """Load a comparison table by run_id. Raises 400/404/500 if invalid/not found/failed."""
     import asyncio
+    _require_safe_id(run_id, "run_id")
     try:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _load_table_sync, run_id)
+    except HTTPException:
+        raise
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
     except Exception as e:
@@ -151,6 +388,122 @@ def _save_table(table: ComparisonTable) -> None:
     except Exception as e:
         logger.error(f"Failed to save pipeline state: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+def _internal_error(exc: BaseException) -> HTTPException:
+    """Log ``exc`` with its traceback and return a generic HTTP 500.
+
+    ``detail=str(e)`` sent file paths, SQL and provider messages to the
+    browser; the details stay in the server log.
+    """
+    logger.error("Report API request failed", exc_info=exc)
+    return HTTPException(status_code=500, detail="Internal server error")
+
+
+# ── Serialised writes to one run (RA override / note / restore / evidence / rerun)
+#
+# Every RA write reads the WHOLE run file, changes one row and writes the whole
+# file back.  Two writes to different rows of one run, run concurrently, made
+# the later save silently drop the earlier change while the audit log already
+# recorded it.  Each run id therefore has a lock, held across load → change →
+# audit → save; the work runs in a worker thread (``asyncio.to_thread``) so
+# neither the file IO nor the lock wait blocks the event loop.
+# Held weakly: an entry lives only while some thread holds / waits on the lock
+# (``with _run_write_lock(id):`` keeps it alive), so ids of runs that do not
+# exist cannot grow the registry, and the same id still maps to ONE lock object
+# for as long as anyone uses it.
+_run_write_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+    weakref.WeakValueDictionary()
+)
+_run_write_locks_guard = threading.Lock()
+
+_RUN_IN_PROGRESS_DETAIL = "Run in progress — pause it or wait until it finishes"
+
+
+def _run_write_lock(run_id: str) -> threading.Lock:
+    with _run_write_locks_guard:
+        lock = _run_write_locks.get(run_id)
+        if lock is None:
+            lock = _run_write_locks[run_id] = threading.Lock()
+        return lock
+
+
+def _run_in_progress(run_id: str) -> bool:
+    """True while a pipeline IN THIS PROCESS is executing ``run_id``.
+
+    Such a pipeline holds the run in memory and saves it again later, which
+    would overwrite an RA change made meanwhile.  Signals used (both are set
+    and cleared by the running code, so a crashed run — whose stored status
+    stays "running" — remains editable):
+      * ``llm_providers`` active-run registry: ``AnalysisPipeline.run()``
+        registers its run id for the whole call (start, resume);
+      * this module's pause/resume control registry
+        (``register_pipeline_control`` / ``unregister_pipeline_control``).
+    """
+    try:
+        from src import llm_providers as _lp
+
+        lock = getattr(_lp, "_active_runs_lock", None)
+        active = getattr(_lp, "_active_runs", None)
+        if lock is not None and active is not None:
+            with lock:
+                if run_id in active:
+                    return True
+    except Exception:  # registry unavailable: fall back to the local one
+        pass
+    with _pipeline_controls_lock:
+        return run_id in _pipeline_controls
+
+
+def _write_run_sync(run_id: str, apply):
+    """Load → change → audit → save one run under its lock (worker thread).
+
+    ``apply(table)`` changes the loaded table in memory (it may raise
+    HTTPException, e.g. 404 for an unknown row) and returns ``(audit, result)``:
+    ``audit`` = keyword arguments for :func:`_audit_report_write`, ``result`` =
+    what the handler returns.  The audit record is written before the save
+    (no change reaches disk without its record); if the save then fails, a
+    ``<action>_NOT_SAVED`` record says so, so log and state never disagree.
+    """
+    with _run_write_lock(run_id):
+        if _run_in_progress(run_id):
+            raise HTTPException(status_code=409, detail=_RUN_IN_PROGRESS_DETAIL)
+        try:
+            table = _load_table_sync(run_id)  # re-read inside the lock
+        except HTTPException:
+            raise
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        except Exception as e:
+            logger.error(f"Failed to load pipeline state {run_id}: {e}")
+            raise HTTPException(status_code=500, detail="Internal server error")
+
+        audit, result = apply(table)
+        _audit_report_write(**audit)
+        try:
+            _save_table(table)
+        except HTTPException:
+            try:
+                _audit_report_write(
+                    **{
+                        **audit,
+                        "action": f"{audit['action']}_NOT_SAVED",
+                        "extra": {
+                            **(audit.get("extra") or {}),
+                            "failure": "pipeline state could not be saved; the change was not applied",
+                        },
+                    }
+                )
+            except HTTPException:
+                pass  # already logged by _audit_report_write
+            raise
+        return result
+
+
+async def _write_run(run_id: str, apply):
+    """Coroutine front of :func:`_write_run_sync` (validated id, worker thread)."""
+    _require_safe_id(run_id, "run_id")
+    return await asyncio.to_thread(_write_run_sync, run_id, apply)
 
 
 def _build_interactions_from_state(rows) -> list[dict]:
@@ -323,11 +676,35 @@ def _build_interactions_from_state(rows) -> list[dict]:
     return interactions
 
 
+def _checklist_key(row_dict: dict) -> str:
+    """Key of a row's clause in TODAY's checklist.
+
+    The checklist was renumbered to the ISO 13485:2016 clause numbers
+    (2026-12).  Runs stored before that keep their old clause ids — history is
+    never rewritten — and their rows carry ``checklist_numbering: None``.  Some
+    old ids still exist today with a different meaning (old "4.2.3" was
+    document control, which is "4.2.4" now), so a stored id must be translated
+    before it is looked up; it is still *displayed* as stored.
+
+    A dict that does not carry the field at all is taken as current: only data
+    that says it is legacy is translated.
+    """
+    clause_id = str(row_dict.get("clause_id") or "")
+    if "checklist_numbering" not in row_dict:
+        return clause_id
+    try:
+        from src.analysis.clause_numbering import checklist_key_for
+
+        return checklist_key_for(clause_id, row_dict.get("checklist_numbering"))
+    except Exception:
+        return clause_id
+
+
 def _enrich_clause_titles(row_dict: dict) -> None:
     """Add clause_title_en and clause_title_ja fields by looking up the ISO 13485 checklist."""
     try:
         from src.analysis.compliance_rules import ISO_13485_CHECKLIST
-        info = ISO_13485_CHECKLIST.get(row_dict.get("clause_id", ""), {})
+        info = ISO_13485_CHECKLIST.get(_checklist_key(row_dict), {})
         if not row_dict.get("clause_title_en"):
             row_dict["clause_title_en"] = info.get("title_en", "")
         if not row_dict.get("clause_title_ja"):
@@ -347,10 +724,16 @@ def _row_to_api(row_dict: dict) -> dict:
     row_dict["verdict_icon"] = v_disp.get("icon", "")
     row_dict["verdict_label_zh"] = v_disp.get("label_zh", verdict or "")
     row_dict["verdict_label_en"] = v_disp.get("label_en", verdict or "")
+    row_dict["verdict_label_ja"] = v_disp.get("label_ja", verdict or "")
     row_dict["risk_icon"] = r_disp.get("icon", "")
     row_dict["risk_label_zh"] = r_disp.get("label_zh", risk or "")
     row_dict["risk_label_en"] = r_disp.get("label_en", risk or "")
+    row_dict["risk_label_ja"] = r_disp.get("label_ja", risk or "")
     row_dict["risk_action_zh"] = r_disp.get("action_zh", "")
+
+    # The id to use for any lookup in today's checklist (clause questions,
+    # titles).  Equals ``clause_id`` for runs in the current numbering.
+    row_dict["checklist_clause_id"] = _checklist_key(row_dict)
 
     _enrich_clause_titles(row_dict)
 
@@ -376,8 +759,7 @@ async def serve_report_page(run_id: str):
         if not run_id:
             raise HTTPException(status_code=404, detail="No valid run_id found")
 
-    if not re.match(r'^[a-zA-Z0-9_\-]+$', run_id):
-        raise HTTPException(status_code=400, detail="Invalid run_id format")
+    _require_safe_id(run_id, "run_id")  # fullmatch: re.match + "$" let "\n" through
 
     html_path = REPORT_STATIC_DIR / "report.html"
     if not html_path.exists():
@@ -404,9 +786,13 @@ async def serve_report_static(filename: str):
 
     filepath = REPORT_STATIC_DIR / filename
     filepath = filepath.resolve()
-    if not str(filepath).startswith(str(REPORT_STATIC_DIR.resolve())):
+    # Containment check on path components, not string prefixes: the old
+    # str.startswith() test let "..\\report_ui_old\\x.js" through (a sibling
+    # directory whose name merely starts with "report_ui"); on Windows "\" is a
+    # separator that Starlette leaves inside the {filename} parameter.
+    if not filepath.is_relative_to(REPORT_STATIC_DIR.resolve()):
         raise HTTPException(status_code=403, detail="Access denied")
-    if not filepath.exists():
+    if not filepath.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
 
     content_types = {
@@ -985,6 +1371,12 @@ async def get_report_translations(lang_code: str):
     import json as _json2
     locales_dir = Path(__file__).parent.parent / "chainlit_app" / "locales"
 
+    # lang_code becomes a file name: on Windows "..\\..\\data\\x" would read any
+    # JSON file on the drive.  Anything that is not a BCP-47-like tag falls back
+    # to the default language, exactly like an unknown language does.
+    if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}", lang_code or ""):
+        lang_code = DEFAULT_LANG
+
     # Normalize: zh-CN maps to zh-TW for report (Traditional Chinese as default)
     if lang_code.startswith("zh") and lang_code != "zh-TW":
         lang_code = "zh-TW"
@@ -1083,6 +1475,19 @@ async def upload_regulation_text(request: Request):
                 status_code=400, detail="regulation_id and content are required"
             )
 
+        # The uploaded text becomes the regulatory baseline of later analyses,
+        # so the upload is attributed like the RA writes (before persisting).
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_REGULATION_UPLOAD",
+            run_id="crossref",
+            row_id=str(regulation_id),
+            user_id=user_id,
+            role=role,
+            before={},
+            after={"filename": filename, "content_chars": len(str(content))},
+        )
+
         from src.storage.mdsap_markdown_storage import get_mdsap_markdown_store
 
         store = get_mdsap_markdown_store()
@@ -1098,7 +1503,7 @@ async def upload_regulation_text(request: Request):
         raise
     except Exception as e:
         logger.error(f"Failed to upload regulation: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 # ============================================================
@@ -1312,6 +1717,19 @@ async def adjust_standard_mapping(request: Request):
                 },
             )
 
+        # The mapping drives which ISO clauses a standard is audited against.
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_STANDARD_MAPPING_ADJUST",
+            run_id="standards",
+            row_id=str(standard_id),
+            user_id=user_id,
+            role=role,
+            before={"iso_13485_clause": old_iso_clause},
+            after={"iso_13485_clause": new_iso_clause},
+            extra={"standard_clause": standard_clause},
+        )
+
         result = mods["adjust_standard_clause_mapping"](
             standard_id=standard_id,
             standard_clause=standard_clause,
@@ -1363,6 +1781,10 @@ async def get_report(run_id: str):
             "standard": state.standard,
             "source_command": getattr(state, "source_command", "regulatory_list"),
             "current_phase": state.current_phase,
+            # Numbering of the clause ids in ``rows``: the current version for
+            # a run made now, null for a run stored before the 2026-12
+            # renumbering (the page then says the ids are the old ones).
+            "checklist_numbering": getattr(state, "checklist_numbering", None),
             "rows": enriched,
             "summary": summary,
             "progress": progress,
@@ -1394,6 +1816,7 @@ async def get_summary(run_id: str):
         "progress": progress,
         "llm_budget": budget,
         "run_metadata": getattr(table.state, "run_metadata", {}),
+        "checklist_numbering": getattr(table.state, "checklist_numbering", None),
     }
     if qa_audit_summary:
         resp["qa_audit_summary"] = qa_audit_summary
@@ -1471,7 +1894,11 @@ async def get_row_detail(run_id: str, row_id: str, lang: str = Query("zh-TW")):
     if clause_id:
         try:
             from src.analysis.compliance_rules import ISO_13485_CHECKLIST, get_audit_question
-            clause_info = ISO_13485_CHECKLIST.get(clause_id, {})
+            # A row stored in the old clause numbering is looked up under its
+            # current key (see _checklist_key).
+            clause_info = ISO_13485_CHECKLIST.get(
+                row_dict.get("checklist_clause_id") or clause_id, {}
+            )
             if clause_info:
                 if not row_dict.get("question_en"):
                     row_dict["question_en"] = get_audit_question(
@@ -1514,6 +1941,49 @@ async def get_row_history(run_id: str, row_id: str):
 # ============================================================
 
 
+_ASSIST_FETCH_MAX_REDIRECTS = 5
+_ASSIST_FETCH_MAX_BYTES = 1_000_000  # only the first 5,000 characters are used
+
+
+def _decode_fetched_body(body: bytes, headers: dict) -> str:
+    """Decode with the response's declared charset; an unknown name -> utf-8."""
+    charset = "utf-8"
+    content_type = str((headers or {}).get("content-type") or "")
+    match = re.search(r"charset\s*=\s*[\"']?([A-Za-z0-9_.:\-]+)", content_type, re.I)
+    if match:
+        charset = match.group(1)
+    try:
+        return body.decode(charset, errors="replace")
+    except (LookupError, ValueError):
+        # A made-up charset name must not turn a good page into a 500.
+        return body.decode("utf-8", errors="replace")
+
+
+async def _fetch_public_url_text(url: str) -> Optional[str]:
+    """The ONE fetch path of ``/llm-assist``: ``url_guard.fetch_public_text``.
+
+    The guard re-checks every redirect hop and connects only to a vetted
+    address, so a public page cannot bounce the server to an internal target
+    (127.0.0.1:6006, cloud metadata).  The body is capped at
+    ``_ASSIST_FETCH_MAX_BYTES``.  Returns the text of a 200 response, else
+    None.  A refused URL / hop raises ``url_guard.UrlNotAllowedError``; a
+    network error raises ``OSError`` — the caller decides.
+    """
+    # Looked up on the module at call time (tests replace the attribute).
+    from src.utils import url_guard
+
+    result = await asyncio.to_thread(
+        url_guard.fetch_public_text,
+        url,
+        max_bytes=_ASSIST_FETCH_MAX_BYTES,
+        timeout=15.0,
+        max_redirects=_ASSIST_FETCH_MAX_REDIRECTS,
+    )
+    if result.status != 200:
+        return None
+    return _decode_fetched_body(result.body[:_ASSIST_FETCH_MAX_BYTES], result.headers)
+
+
 async def _llm_assist_analyze(
     request: Request,
     user_input: str,
@@ -1538,35 +2008,40 @@ async def _llm_assist_analyze(
     ):
         # 1. Extract URLs from input
         url_pattern = _re.compile(r'https?://[^\s<>"\')\]]+')
-        found_urls = url_pattern.findall(user_input)
+        found_urls = list(dict.fromkeys(url_pattern.findall(user_input)))[:3]
         text_without_urls = url_pattern.sub("", user_input).strip()
 
-        # 2. Fetch URL content if any
+        # 2. SSRF guard BEFORE any fetch: the server must not be pointed at
+        # itself or the internal network (127.0.0.1:6006, cloud metadata,
+        # intranet hosts) and hand the page back in "analysis".  The check
+        # resolves DNS, so it runs in a worker thread.
+        from src.utils.url_guard import check_public_http_url
+
+        for url in found_urls:
+            ok, reason = await asyncio.to_thread(check_public_http_url, url)
+            if not ok:
+                raise HTTPException(status_code=400, detail=f"URL not allowed: {reason}")
+
+        # 3. Fetch URL content if any
         fetched_content = {}
+        # Exactly one fetch path (the guarded one): no app.py helper that
+        # follows redirects unchecked and no third-party reader fallback.
         if found_urls:
-            try:
-                from src.chainlit_app.app import _fetch_web_full_content
+            from src.utils import url_guard
 
-                fetched_content = await _fetch_web_full_content(
-                    found_urls, max_urls=3, timeout=15.0
-                )
-            except Exception as e:
-                logger.warning(f"URL fetch failed in llm_assist: {e}")
+            for url in found_urls:
                 try:
-                    import httpx
-
-                    async with httpx.AsyncClient(
-                        timeout=10.0, follow_redirects=True
-                    ) as client:
-                        for url in found_urls[:3]:
-                            try:
-                                resp = await client.get(url)
-                                if resp.status_code == 200:
-                                    fetched_content[url] = resp.text[:5000]
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
+                    text = await _fetch_public_url_text(url)
+                except url_guard.UrlNotAllowedError as refused:
+                    # A redirect hop led somewhere internal.
+                    raise HTTPException(
+                        status_code=400, detail=f"URL not allowed: {refused.reason}"
+                    )
+                except Exception as fetch_exc:
+                    logger.warning("llm_assist: fetch of a URL skipped: %s", fetch_exc)
+                    continue
+                if text:
+                    fetched_content[url] = text[:5000]
 
         # 3. Build LLM prompt based on context_type
         context_prompts = {
@@ -1599,8 +2074,14 @@ async def _llm_assist_analyze(
 
         # 4. Call LLM
         try:
+            from src.llm_providers import is_llm_error_response, llm_error_message
+
             llm_fn = _get_llm_completion_fn(request)
-            response = llm_fn(
+            # The completion call is synchronous and can take a minute; in a
+            # worker thread it does not freeze the server's event loop (chat
+            # sessions, SSE streams and every other request share that loop).
+            response = await asyncio.to_thread(
+                llm_fn,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_message},
@@ -1610,6 +2091,12 @@ async def _llm_assist_analyze(
             )
             if hasattr(response, "choices") and response.choices:
                 analysis_text = response.choices[0].message.content
+            elif is_llm_error_response(response):
+                # manager.completion returns {"content": "[ERROR] …", "all_failed": True}
+                # on failure instead of raising — never show that as an analysis.
+                raise RuntimeError(llm_error_message(response))
+            elif isinstance(response, dict):
+                analysis_text = response.get("content", "")
             else:
                 analysis_text = str(response)
         except Exception as e:
@@ -1644,9 +2131,16 @@ async def llm_assist_endpoint(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    user_input = body.get("user_input", "").strip()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object")
+    user_input = body.get("user_input", "")
     context_type = body.get("context_type", "note")
     context_data = body.get("context_data")
+    if not isinstance(user_input, str) or not isinstance(context_type, str):
+        raise HTTPException(
+            status_code=400, detail="'user_input' and 'context_type' must be strings"
+        )
+    user_input = user_input.strip()
 
     if not user_input:
         raise HTTPException(status_code=400, detail="Missing 'user_input' field")
@@ -1695,13 +2189,21 @@ def _resolve_authenticated_user(request: Request) -> tuple[str, str]:
     created and the app restarts, AUTH_ENABLED flips to True and this
     function goes back to strictly requiring a verified session.
 
+    2026-12-08: the router-level gate (``_require_report_access``) runs this
+    once per request and stores the result on ``request.state.report_user``;
+    a handler calling it again gets that identity back without re-validating
+    the token.  Whether a session is required at all is decided by
+    ``_report_auth_required()`` (one switch, shared with the gate).
+
     Raises:
         HTTPException 401 when the caller has no valid session (only once
         AUTH_ENABLED is True, i.e. at least one account exists).
     """
-    from src.config import AUTH_ENABLED
+    cached = getattr(request.state, "report_user", None)
+    if cached:
+        return cached
 
-    if not AUTH_ENABLED:
+    if not _report_auth_required():
         return "anonymous", "unverified"
 
     try:
@@ -1804,56 +2306,58 @@ async def override_verdict(run_id: str, row_id: str, body: dict, request: Reques
 
         if not new_verdict:
             raise HTTPException(status_code=400, detail="Missing 'verdict' field")
-        if new_verdict not in Verdict.ALL:
+        if not isinstance(new_verdict, str) or new_verdict not in Verdict.ALL:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid verdict: {new_verdict}. Must be one of {Verdict.ALL}",
+                detail=f"Invalid verdict. Must be one of {Verdict.ALL}",
             )
+        if not isinstance(reason, str):
+            raise HTTPException(status_code=400, detail="'reason' must be a string")
         if not reason:
             raise HTTPException(status_code=400, detail="Missing 'reason' field")
 
-        table = await _load_table(run_id)
-        prev_row = table.state.get_row(row_id)
-        if prev_row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
-        before = {
-            "verdict": prev_row.verdict,
-            "risk_level": prev_row.risk_level,
-            "ra_override": prev_row.ra_override,
-        }
-        clause_id = getattr(prev_row, "clause_id", "")
-        doc_id = getattr(prev_row, "doc_id", "")
+        def _apply(table):
+            prev_row = table.state.get_row(row_id)
+            if prev_row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            before = {
+                "verdict": prev_row.verdict,
+                "risk_level": prev_row.risk_level,
+                "ra_override": prev_row.ra_override,
+            }
+            clause_id = getattr(prev_row, "clause_id", "")
+            doc_id = getattr(prev_row, "doc_id", "")
 
-        updated = table.override_verdict(row_id, new_verdict, reason, user_id)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            updated = table.override_verdict(row_id, new_verdict, reason, user_id)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        # Auto-recalculate risk based on new verdict
-        # Verdict → gap_severity reverse mapping, then risk matrix lookup
-        if updated.audit_impact and new_verdict:
-            new_risk = _verdict_to_risk(new_verdict, updated.audit_impact)
-            if new_risk:
+            # Auto-recalculate risk based on new verdict (risk_matrix.verdict_to_risk).
+            # None — "insufficient data" / "not applicable", or no usable audit
+            # impact — is written as None too: keeping the previous risk level
+            # would leave a stale level that contradicts the overridden verdict.
+            new_risk = _verdict_to_risk(new_verdict, updated.audit_impact or "")
+            if updated.risk_level != new_risk:
                 updated.risk_level = new_risk
                 table.state.update_row(updated)
 
-        _audit_report_write(
-            action="RA_VERDICT_OVERRIDE",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={
-                "verdict": updated.verdict,
-                "risk_level": updated.risk_level,
-                "ra_override": updated.ra_override,
-            },
-            extra={"clause_id": clause_id, "doc_id": doc_id, "reason": reason},
-        )
+            audit = dict(
+                action="RA_VERDICT_OVERRIDE",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={
+                    "verdict": updated.verdict,
+                    "risk_level": updated.risk_level,
+                    "ra_override": updated.ra_override,
+                },
+                extra={"clause_id": clause_id, "doc_id": doc_id, "reason": reason},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-        _save_table(table)
-
-        row_dict = _row_to_api(updated.to_dict())
+        row_dict = await _write_run(run_id, _apply)
         return JSONResponse(content={"success": True, "row": row_dict})
 
 
@@ -1872,35 +2376,36 @@ async def add_note(run_id: str, row_id: str, body: dict, request: Request):
     with _phoenix_report_span("report_add_note", {"run_id": run_id, "row_id": row_id}):
         note = body.get("note", "")
 
+        if not isinstance(note, str):
+            raise HTTPException(status_code=400, detail="'note' must be a string")
         if not note:
             raise HTTPException(status_code=400, detail="Missing 'note' field")
 
-        table = await _load_table(run_id)
-        prev_row = table.state.get_row(row_id)
-        if prev_row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
-        before = {"ra_notes": prev_row.ra_notes}
-        clause_id = getattr(prev_row, "clause_id", "")
-        doc_id = getattr(prev_row, "doc_id", "")
+        def _apply(table):
+            prev_row = table.state.get_row(row_id)
+            if prev_row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            before = {"ra_notes": prev_row.ra_notes}
+            clause_id = getattr(prev_row, "clause_id", "")
+            doc_id = getattr(prev_row, "doc_id", "")
 
-        updated = table.add_clause_note(row_id, note, user_id)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            updated = table.add_clause_note(row_id, note, user_id)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        _audit_report_write(
-            action="RA_CLAUSE_NOTE",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={"ra_notes": updated.ra_notes},
-            extra={"clause_id": clause_id, "doc_id": doc_id},
-        )
+            audit = dict(
+                action="RA_CLAUSE_NOTE",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={"ra_notes": updated.ra_notes},
+                extra={"clause_id": clause_id, "doc_id": doc_id},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-        _save_table(table)
-
-        row_dict = _row_to_api(updated.to_dict())
+        row_dict = await _write_run(run_id, _apply)
         return JSONResponse(content={"success": True, "row": row_dict})
 
 
@@ -1916,38 +2421,37 @@ async def restore_original(run_id: str, row_id: str, request: Request):
     with _phoenix_report_span(
         "report_restore_original", {"run_id": run_id, "row_id": row_id}
     ):
-        table = await _load_table(run_id)
-        prev_row = table.state.get_row(row_id)
-        if prev_row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
-        before = {
-            "verdict": prev_row.verdict,
-            "ra_override": prev_row.ra_override,
-        }
-        clause_id = getattr(prev_row, "clause_id", "")
-        doc_id = getattr(prev_row, "doc_id", "")
+        def _apply(table):
+            prev_row = table.state.get_row(row_id)
+            if prev_row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            before = {
+                "verdict": prev_row.verdict,
+                "ra_override": prev_row.ra_override,
+            }
+            clause_id = getattr(prev_row, "clause_id", "")
+            doc_id = getattr(prev_row, "doc_id", "")
 
-        updated = table.restore_llm_original(row_id, user_id)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            updated = table.restore_llm_original(row_id, user_id)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        _audit_report_write(
-            action="RA_OVERRIDE_RESTORED",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={
-                "verdict": updated.verdict,
-                "ra_override": updated.ra_override,
-            },
-            extra={"clause_id": clause_id, "doc_id": doc_id},
-        )
+            audit = dict(
+                action="RA_OVERRIDE_RESTORED",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={
+                    "verdict": updated.verdict,
+                    "ra_override": updated.ra_override,
+                },
+                extra={"clause_id": clause_id, "doc_id": doc_id},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-        _save_table(table)
-
-        row_dict = _row_to_api(updated.to_dict())
+        row_dict = await _write_run(run_id, _apply)
         return JSONResponse(content={"success": True, "row": row_dict})
 
 
@@ -1993,42 +2497,42 @@ async def confirm_evidence_update(
     with _phoenix_report_span(
         "report_evidence_confirm", {"run_id": run_id, "row_id": row_id}
     ):
-        table = await _load_table(run_id)
-        prev_row = table.state.get_row(row_id)
-        if prev_row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
-        before = {
-            "verdict": prev_row.verdict,
-            "risk_level": prev_row.risk_level,
-            "gap_severity": prev_row.gap_severity,
-            "evidence_count": len(prev_row.evidence_items or []),
-        }
-        clause_id = getattr(prev_row, "clause_id", "")
-        doc_id = getattr(prev_row, "doc_id", "")
+        def _apply(table):
+            prev_row = table.state.get_row(row_id)
+            if prev_row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            before = {
+                "verdict": prev_row.verdict,
+                "risk_level": prev_row.risk_level,
+                "gap_severity": prev_row.gap_severity,
+                "evidence_count": len(prev_row.evidence_items or []),
+            }
+            clause_id = getattr(prev_row, "clause_id", "")
+            doc_id = getattr(prev_row, "doc_id", "")
 
-        updated = table.update_evidence_items(row_id, evidence_items, user_id)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            updated = table.update_evidence_items(row_id, evidence_items, user_id)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        _audit_report_write(
-            action="RA_EVIDENCE_UPDATE",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={
-                "verdict": updated.verdict,
-                "risk_level": updated.risk_level,
-                "gap_severity": updated.gap_severity,
-                "evidence_count": len(updated.evidence_items or []),
-            },
-            extra={"clause_id": clause_id, "doc_id": doc_id},
-        )
+            audit = dict(
+                action="RA_EVIDENCE_UPDATE",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={
+                    "verdict": updated.verdict,
+                    "risk_level": updated.risk_level,
+                    "gap_severity": updated.gap_severity,
+                    "evidence_count": len(updated.evidence_items or []),
+                },
+                extra={"clause_id": clause_id, "doc_id": doc_id},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-        _save_table(table)
+        row_dict = await _write_run(run_id, _apply)
 
-    row_dict = _row_to_api(updated.to_dict())
     return JSONResponse(content={"success": True, "row": row_dict})
 
 
@@ -2046,53 +2550,53 @@ async def deep_recalc_evidence(
     with _phoenix_report_span(
         "report_evidence_deep_recalc", {"run_id": run_id, "row_id": row_id}
     ):
-        table = await _load_table(run_id)
-        row = table.state.get_row(row_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+        def _apply(table):
+            row = table.state.get_row(row_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        before = {
-            "verdict": row.verdict,
-            "risk_level": row.risk_level,
-            "gap_severity": row.gap_severity,
-            "current_phase": row.current_phase,
-        }
-        clause_id = getattr(row, "clause_id", "")
-        doc_id = getattr(row, "doc_id", "")
-
-        row.version_history.append(
-            {
-                "action": "deep_recalc_requested",
-                "previous_verdict": row.verdict,
-                "previous_risk_level": row.risk_level,
-                "by": user_id,
-                "at": time.time(),
+            before = {
+                "verdict": row.verdict,
+                "risk_level": row.risk_level,
+                "gap_severity": row.gap_severity,
+                "current_phase": row.current_phase,
             }
-        )
+            clause_id = getattr(row, "clause_id", "")
+            doc_id = getattr(row, "doc_id", "")
 
-        updated = table.reset_row_for_rerun(row_id, Phase.GAP_SCAN)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            row.version_history.append(
+                {
+                    "action": "deep_recalc_requested",
+                    "previous_verdict": row.verdict,
+                    "previous_risk_level": row.risk_level,
+                    "by": user_id,
+                    "at": time.time(),
+                }
+            )
 
-        _audit_report_write(
-            action="RA_EVIDENCE_DEEP_RECALC",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={
-                "verdict": updated.verdict,
-                "risk_level": updated.risk_level,
-                "gap_severity": updated.gap_severity,
-                "current_phase": updated.current_phase,
-            },
-            extra={"clause_id": clause_id, "doc_id": doc_id},
-        )
+            updated = table.reset_row_for_rerun(row_id, Phase.GAP_SCAN)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        _save_table(table)
+            audit = dict(
+                action="RA_EVIDENCE_DEEP_RECALC",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={
+                    "verdict": updated.verdict,
+                    "risk_level": updated.risk_level,
+                    "gap_severity": updated.gap_severity,
+                    "current_phase": updated.current_phase,
+                },
+                extra={"clause_id": clause_id, "doc_id": doc_id},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-    row_dict = _row_to_api(updated.to_dict())
+        row_dict = await _write_run(run_id, _apply)
+
     return JSONResponse(
         content={
             "success": True,
@@ -2129,41 +2633,40 @@ async def reset_for_rerun(
                 detail=f"Invalid phase: {from_phase_str}",
             )
 
-        table = await _load_table(run_id)
-        prev_row = table.state.get_row(row_id)
-        if prev_row is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
-        before = {
-            "verdict": prev_row.verdict,
-            "risk_level": prev_row.risk_level,
-            "gap_severity": prev_row.gap_severity,
-        }
-        clause_id = getattr(prev_row, "clause_id", "")
-        doc_id = getattr(prev_row, "doc_id", "")
+        def _apply(table):
+            prev_row = table.state.get_row(row_id)
+            if prev_row is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            before = {
+                "verdict": prev_row.verdict,
+                "risk_level": prev_row.risk_level,
+                "gap_severity": prev_row.gap_severity,
+            }
+            clause_id = getattr(prev_row, "clause_id", "")
+            doc_id = getattr(prev_row, "doc_id", "")
 
-        updated = table.reset_row_for_rerun(row_id, from_phase)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
+            updated = table.reset_row_for_rerun(row_id, from_phase)
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Row '{row_id}' not found")
 
-        _audit_report_write(
-            action="RA_ROW_RESET_FOR_RERUN",
-            run_id=run_id,
-            row_id=row_id,
-            user_id=user_id,
-            role=role,
-            before=before,
-            after={
-                "verdict": updated.verdict,
-                "risk_level": updated.risk_level,
-                "gap_severity": updated.gap_severity,
-                "from_phase": from_phase.value,
-            },
-            extra={"clause_id": clause_id, "doc_id": doc_id},
-        )
+            audit = dict(
+                action="RA_ROW_RESET_FOR_RERUN",
+                run_id=run_id,
+                row_id=row_id,
+                user_id=user_id,
+                role=role,
+                before=before,
+                after={
+                    "verdict": updated.verdict,
+                    "risk_level": updated.risk_level,
+                    "gap_severity": updated.gap_severity,
+                    "from_phase": from_phase.value,
+                },
+                extra={"clause_id": clause_id, "doc_id": doc_id},
+            )
+            return audit, _row_to_api(updated.to_dict())
 
-        _save_table(table)
-
-        row_dict = _row_to_api(updated.to_dict())
+        row_dict = await _write_run(run_id, _apply)
         return JSONResponse(
             content={
                 "success": True,
@@ -2196,8 +2699,8 @@ _SUMMARY_EXPORT_TEXT = {
         "llm_calls": "LLM 呼叫次數",
         "budget_pct": "預算使用率",
         "incomplete": "（Pipeline 未完成）",
-        "detail_headers": ["條款", "文件", "稽核影響", "判定", "風險", "差距", "RA 標記", "Pipeline 狀態"],
-        "xl_detail_headers": ["條款 ID", "條款名稱", "文件 ID", "文件標題", "稽核影響", "稽核問題", "判定", "風險等級", "差距嚴重度", "證據 (找到/總計)", "RA 標記", "RA 覆寫", "RA 備註", "Pipeline 狀態"],
+        "detail_headers": ["條款", "文件", "稽核影響", "判定", "風險", "差距", "RA 標記", "Pipeline 狀態", "判定說明"],
+        "xl_detail_headers": ["條款 ID", "條款名稱", "文件 ID", "文件標題", "稽核影響", "稽核問題", "判定", "風險等級", "差距嚴重度", "證據 (找到/總計)", "RA 標記", "RA 覆寫", "RA 備註", "Pipeline 狀態", "判定說明"],
         "xl_sheet_main": "合規分析",
         "xl_sheet_pipeline": "Pipeline 進度",
         "xl_sheet_qa": "QA 稽核摘要",
@@ -2220,8 +2723,8 @@ _SUMMARY_EXPORT_TEXT = {
         "llm_calls": "LLM Calls",
         "budget_pct": "Budget Used",
         "incomplete": "(Pipeline Incomplete)",
-        "detail_headers": ["Clause", "Document", "Audit Impact", "Verdict", "Risk", "Gap", "RA Flag", "Pipeline Status"],
-        "xl_detail_headers": ["Clause ID", "Clause Title", "Doc ID", "Doc Title", "Audit Impact", "Audit Question", "Verdict", "Risk Level", "Gap Severity", "Evidence (found/total)", "RA Flag", "RA Override", "RA Notes", "Pipeline Status"],
+        "detail_headers": ["Clause", "Document", "Audit Impact", "Verdict", "Risk", "Gap", "RA Flag", "Pipeline Status", "Verdict Remarks"],
+        "xl_detail_headers": ["Clause ID", "Clause Title", "Doc ID", "Doc Title", "Audit Impact", "Audit Question", "Verdict", "Risk Level", "Gap Severity", "Evidence (found/total)", "RA Flag", "RA Override", "RA Notes", "Pipeline Status", "Verdict Remarks"],
         "xl_sheet_main": "Compliance Analysis",
         "xl_sheet_pipeline": "Pipeline Progress",
         "xl_sheet_qa": "QA Audit Summary",
@@ -2244,14 +2747,39 @@ _SUMMARY_EXPORT_TEXT = {
         "llm_calls": "LLM 呼び出し数",
         "budget_pct": "予算使用率",
         "incomplete": "（パイプライン未完了）",
-        "detail_headers": ["条項", "文書", "監査影響", "判定", "リスク", "ギャップ", "RA フラグ", "パイプライン状態"],
-        "xl_detail_headers": ["条項 ID", "条項名", "文書 ID", "文書タイトル", "監査影響", "監査質問", "判定", "リスクレベル", "ギャップ深刻度", "証拠 (発見/総計)", "RA フラグ", "RA 上書き", "RA メモ", "パイプライン状態"],
+        "detail_headers": ["条項", "文書", "監査影響", "判定", "リスク", "ギャップ", "RA フラグ", "パイプライン状態", "判定の備考"],
+        "xl_detail_headers": ["条項 ID", "条項名", "文書 ID", "文書タイトル", "監査影響", "監査質問", "判定", "リスクレベル", "ギャップ深刻度", "証拠 (発見/総計)", "RA フラグ", "RA 上書き", "RA メモ", "パイプライン状態", "判定の備考"],
         "xl_sheet_main": "コンプライアンス分析",
         "xl_sheet_pipeline": "パイプライン進捗",
         "xl_sheet_qa": "QA 監査サマリー",
         "src_labels": {"regulatory_list": "規制リスト", "regulatory_update": "規制リスト更新"},
     },
 }
+
+
+def _export_cells(row: dict, lang: str, incomplete_label: str) -> tuple[str, str, str]:
+    """``(verdict, risk, remarks)`` texts of one row for the summary exports.
+
+    A row the pipeline has not judged yet shows the "pipeline incomplete"
+    label.  A judged row always shows its verdict label — including the two
+    "cannot judge" verdicts (insufficient data / not applicable), which carry
+    no risk level: their risk is "—", not "pipeline incomplete".  The remarks
+    say why a verdict is not a plain evidence count (document without content,
+    exclusion statement, cross-examination outcome …).
+    """
+    from src.utils.crossexam_export import (
+        format_risk_cell,
+        format_verdict_cell,
+        format_verdict_remark,
+    )
+
+    if row.get("verdict"):
+        verdict_text = format_verdict_cell(row, lang)
+        risk_text = format_risk_cell(row, lang)
+    else:
+        verdict_text = incomplete_label
+        risk_text = format_risk_cell(row, lang) if row.get("risk_level") else incomplete_label
+    return verdict_text, risk_text, format_verdict_remark(row, lang)
 
 
 @report_router.get("/{run_id}/export/{fmt}")
@@ -2276,10 +2804,31 @@ async def export_report(
     if fmt not in ("word", "excel"):
         raise HTTPException(status_code=400, detail="Format must be 'word' or 'excel'")
 
+    table = await _load_table(run_id)
+    # Building the docx / xlsx (python-docx, openpyxl, crossref tables, the
+    # file write) takes seconds for a large run: in a worker thread it does not
+    # stall chat, SSE and every other request on the event loop.
+    filepath = await asyncio.to_thread(_build_summary_export, table, run_id, fmt, lang)
+
+    content_type = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        if fmt == "word"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    return FileResponse(
+        filepath,
+        media_type=content_type,
+        filename=filepath.name,
+    )
+
+
+def _build_summary_export(table: ComparisonTable, run_id: str, fmt: str, lang: str) -> Path:
+    """Write the summary Word / Excel file of ``table``; returns its path (sync)."""
+    from src.utils.export_safe import neutralise_formulas, xl_value
+
     _lk = "ja" if lang.startswith("ja") else "en" if not lang.startswith("zh") else "zh"
     _tx = _SUMMARY_EXPORT_TEXT[_lk]
 
-    table = await _load_table(run_id)
     flat_rows = table.to_flat_rows(lang=lang)
     summary = table.summary()
 
@@ -2352,16 +2901,14 @@ async def export_report(
                 for ri, row in enumerate(flat_rows, 1):
                     tbl.rows[ri].cells[0].text = f"{row.get('clause_id', '')} {row.get('clause_title', '')}"
                     tbl.rows[ri].cells[1].text = f"{row.get('doc_id', '')}"
-                    tbl.rows[ri].cells[2].text = row.get("audit_impact", "")
-                    _v_icon = row.get("verdict_icon", "")
-                    _v_label = row.get("verdict_label", "")
-                    tbl.rows[ri].cells[3].text = f"{_v_icon} {_v_label}" if _v_icon or _v_label else _incomplete_label
-                    _r_icon = row.get("risk_icon", "")
-                    _r_label = row.get("risk_label", "")
-                    tbl.rows[ri].cells[4].text = f"{_r_icon} {_r_label}" if _r_icon or _r_label else _incomplete_label
+                    tbl.rows[ri].cells[2].text = row.get("audit_impact", "") or ""
+                    _v_text, _r_text, _remark = _export_cells(row, lang, _incomplete_label)
+                    tbl.rows[ri].cells[3].text = _v_text
+                    tbl.rows[ri].cells[4].text = _r_text
                     tbl.rows[ri].cells[5].text = row.get("gap_severity", "") or ""
                     tbl.rows[ri].cells[6].text = "⚠️" if row.get("flagged_for_ra") else ""
                     tbl.rows[ri].cells[7].text = _pipeline_status_str(row.get("phase_status_summary", {}))
+                    tbl.rows[ri].cells[8].text = _remark
 
             _qa_sum = getattr(table.state, "qa_audit_summary", None)
             if _qa_sum and not _qa_sum.get("skipped"):
@@ -2409,7 +2956,8 @@ async def export_report(
                 value=_tx["title"].format(src_label=src_label),
             )
             title_cell.font = Font(bold=True, size=14)
-            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=14)
+            _xl_cols = len(_tx["xl_detail_headers"])
+            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=_xl_cols)
 
             meta_cell = ws.cell(
                 row=2,
@@ -2417,7 +2965,7 @@ async def export_report(
                 value=_tx["meta"].format(run_id=run_id, src_label=src_label, ts=_dt_xl.now().strftime("%Y-%m-%d %H:%M:%S")),
             )
             meta_cell.font = Font(size=9, color="808080")
-            ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=14)
+            ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=_xl_cols)
 
             TITLE_ROWS = 3
             data_start_row = TITLE_ROWS + 1
@@ -2435,32 +2983,20 @@ async def export_report(
                 cell.alignment = Alignment(horizontal="center")
 
             _xl_incomplete = _tx["incomplete"]
+            # Document titles, notes, override reasons and model text: cleaned
+            # of characters openpyxl rejects (xl_value); formulas are
+            # neutralised for the whole workbook right before it is saved.
             for ri, row in enumerate(flat_rows, data_start_row + 1):
-                ws.cell(row=ri, column=1, value=row.get("clause_id", ""))
-                ws.cell(row=ri, column=2, value=row.get("clause_title", ""))
-                ws.cell(row=ri, column=3, value=row.get("doc_id", ""))
-                ws.cell(row=ri, column=4, value=row.get("doc_title", ""))
-                ws.cell(row=ri, column=5, value=row.get("audit_impact", ""))
-                ws.cell(row=ri, column=6, value=row.get("audit_question", ""))
-                _xv_icon = row.get("verdict_icon", "")
-                _xv_label = row.get("verdict_label", "")
-                ws.cell(
-                    row=ri,
-                    column=7,
-                    value=f"{_xv_icon} {_xv_label}"
-                    if _xv_icon or _xv_label
-                    else _xl_incomplete,
-                )
-                _xr_icon = row.get("risk_icon", "")
-                _xr_label = row.get("risk_label", "")
-                ws.cell(
-                    row=ri,
-                    column=8,
-                    value=f"{_xr_icon} {_xr_label}"
-                    if _xr_icon or _xr_label
-                    else _xl_incomplete,
-                )
-                ws.cell(row=ri, column=9, value=row.get("gap_severity", "") or "")
+                ws.cell(row=ri, column=1, value=xl_value(row.get("clause_id", "")))
+                ws.cell(row=ri, column=2, value=xl_value(row.get("clause_title", "")))
+                ws.cell(row=ri, column=3, value=xl_value(row.get("doc_id", "")))
+                ws.cell(row=ri, column=4, value=xl_value(row.get("doc_title", "")))
+                ws.cell(row=ri, column=5, value=xl_value(row.get("audit_impact", "")))
+                ws.cell(row=ri, column=6, value=xl_value(row.get("audit_question", "")))
+                _xv_text, _xr_text, _x_remark = _export_cells(row, lang, _xl_incomplete)
+                ws.cell(row=ri, column=7, value=xl_value(_xv_text))
+                ws.cell(row=ri, column=8, value=xl_value(_xr_text))
+                ws.cell(row=ri, column=9, value=xl_value(row.get("gap_severity", "") or ""))
                 ws.cell(
                     row=ri,
                     column=10,
@@ -2473,13 +3009,14 @@ async def export_report(
                 ws.cell(
                     row=ri,
                     column=12,
-                    value=override.get("reason", "")
+                    value=xl_value(override.get("reason", ""))
                     if isinstance(override, dict)
                     else "",
                 )
-                ws.cell(row=ri, column=13, value=row.get("ra_notes", "") or "")
+                ws.cell(row=ri, column=13, value=xl_value(row.get("ra_notes", "") or ""))
                 from src.utils.crossexam_export import _pipeline_status_str as _pss
-                ws.cell(row=ri, column=14, value=_pss(row.get("phase_status_summary", {})))
+                ws.cell(row=ri, column=14, value=xl_value(_pss(row.get("phase_status_summary", {}))))
+                ws.cell(row=ri, column=15, value=xl_value(_x_remark))
 
             # Auto-width
             for idx, col in enumerate(ws.columns, 1):
@@ -2527,7 +3064,7 @@ async def export_report(
                     qa_summary_data.append((_tx["qa_recs"], "; ".join(qa_recs_xl)))
                 for ri_qa, (k, v) in enumerate(qa_summary_data, 1):
                     ws_qa.cell(row=ri_qa, column=1, value=k).font = Font(bold=True)
-                    ws_qa.cell(row=ri_qa, column=2, value=str(v))
+                    ws_qa.cell(row=ri_qa, column=2, value=xl_value(str(v)))
                 ws_qa.column_dimensions["A"].width = 20
                 ws_qa.column_dimensions["B"].width = 80
 
@@ -2541,6 +3078,9 @@ async def export_report(
                 append_crossref_table_excel(wb, lang=lang)
             except Exception:
                 pass
+            # A note / reason / title starting with "=" was stored as a formula
+            # that Excel runs for whoever opens the file: every cell is data.
+            neutralise_formulas(wb)
             safe_save_binary(filepath, wb.save)
     except ImportError:
         raise HTTPException(
@@ -2553,17 +3093,7 @@ async def export_report(
 
     if not filepath.exists():
         raise HTTPException(status_code=500, detail="Export file was not created")
-
-    content_type = (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        if fmt == "word"
-        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
-    return FileResponse(
-        filepath,
-        media_type=content_type,
-        filename=filepath.name,
-    )
+    return filepath
 
 
 # ============================================================
@@ -2632,22 +3162,14 @@ async def get_filter_options(run_id: str):
 def _verdict_to_risk(verdict: str, audit_impact: str) -> Optional[str]:
     """Reverse-map verdict to risk level using the risk matrix.
 
-    When RA overrides verdict, we recalculate risk deterministically.
+    When RA overrides verdict, we recalculate risk deterministically.  Delegates
+    to ``risk_matrix.verdict_to_risk`` — the single mapping shared with the
+    pipeline — so an overridden "partial" never lands on a non-compliance risk
+    level (the old local map sent partial -> "incomplete", i.e. immediate
+    correction on critical clauses) and "insufficient data" / "not applicable"
+    carry no risk level (None) instead of being treated as "missing".
     """
-    # Verdict → gap_severity mapping (simplified)
-    verdict_gap_map = {
-        Verdict.FULL_COMPLIANCE: "none",
-        Verdict.PARTIAL_COMPLIANCE: "incomplete",
-        Verdict.NON_COMPLIANCE: "missing",
-        Verdict.INSUFFICIENT_DATA: "missing",
-    }
-
-    gap_severity = verdict_gap_map.get(verdict)
-    if gap_severity is None:
-        return None
-
-    result = assess_risk(audit_impact, gap_severity)
-    return result  # assess_risk returns risk level string directly
+    return verdict_to_risk(verdict, audit_impact)
 
 
 def _build_export_assessment(flat_rows: list[dict], summary: dict, lang: str = "zh-TW") -> str:
@@ -2666,7 +3188,8 @@ def _build_export_assessment(flat_rows: list[dict], summary: dict, lang: str = "
     _h_doc = "Document" if _is_en else "文書" if _is_ja else "文件"
     _h_verdict = "Verdict" if _is_en else "判定" if _is_ja else "判定"
     _h_risk = "Risk" if _is_en else "リスク" if _is_ja else "風險"
-    _h_impact = "Audit Impact" if _is_en else "稽核影響" if _is_ja else "稽核影響"
+    _h_remark = "Verdict Remarks" if _is_en else "判定の備考" if _is_ja else "判定說明"
+    _h_impact = "Audit Impact" if _is_en else "監査影響" if _is_ja else "稽核影響"
     _h_evidence = "Evidence" if _is_en else "証拠" if _is_ja else "證據"
     _h_found = "found" if _is_en else "件が見つかりました" if _is_ja else "項找到"
     _h_remedy = "Improvement Suggestion" if _is_en else "改善提案" if _is_ja else "改善建議"
@@ -2686,11 +3209,26 @@ def _build_export_assessment(flat_rows: list[dict], summary: dict, lang: str = "
         "",
     ]
 
-    vd = summary.get("verdict_distribution", {})
-    for v, count in vd.items():
+    # All five verdicts in their fixed order (unknown values last), then the
+    # compliance rate — computed over the rows that could be judged only, so
+    # "insufficient data" / "not applicable" rows neither raise nor lower it.
+    vd = summary.get("verdict_distribution", {}) or {}
+    ordered = [(v, vd[v]) for v in Verdict.ALL if v in vd]
+    ordered += [(v, n) for v, n in vd.items() if v not in Verdict.ALL]
+    for v, count in ordered:
         disp = VERDICT_DISPLAY.get(v, {})
         label = disp.get(f"label_{_lk}", disp.get("label_zh", v))
-        lines.append(f"- {disp.get('icon', '')} {label}: {count} {_items}")
+        lines.append(f"- {disp.get('icon', '')} {label}: {count} {_items}".replace("-  ", "- "))
+    try:
+        from src.utils.crossexam_export import summarize_verdict_tally
+
+        tally_lines = summarize_verdict_tally(summary, flat_rows, lang)["lines"]
+    except Exception as exc:  # the tally is an addition; never lose the export for it
+        logger.warning("Verdict tally for the summary export failed: %s", exc)
+        tally_lines = []
+    if tally_lines:
+        lines.append("")
+        lines.extend(tally_lines)
 
     lines.append("")
     lines.append(f"## {_h_risk_dist}")
@@ -2711,10 +3249,11 @@ def _build_export_assessment(flat_rows: list[dict], summary: dict, lang: str = "
         lines.append(
             f"- **{_h_doc}**: {row.get('doc_title', '')} ({row.get('doc_id', '')})"
         )
-        _md_v = f"{row.get('verdict_icon', '')} {row.get('verdict_label', '')}".strip()
-        _md_r = f"{row.get('risk_icon', '')} {row.get('risk_label', '')}".strip()
-        lines.append(f"- **{_h_verdict}**: {_md_v or _incomplete}")
-        lines.append(f"- **{_h_risk}**: {_md_r or _incomplete}")
+        _md_v, _md_r, _md_remark = _export_cells(row, lang, _incomplete)
+        lines.append(f"- **{_h_verdict}**: {_md_v}")
+        lines.append(f"- **{_h_risk}**: {_md_r}")
+        if _md_remark:
+            lines.append(f"- **{_h_remark}**: {_md_remark}")
         lines.append(f"- **{_h_impact}**: {row.get('audit_impact', '')}")
         ev_found = row.get("evidence_found", 0)
         ev_total = row.get("evidence_total", 0)
@@ -2751,6 +3290,22 @@ _event_queues: dict[str, list[asyncio.Queue]] = defaultdict(list)
 _EVENT_HISTORY_MAX = 1000
 _event_history: dict[str, deque] = {}
 _event_history_lock = threading.Lock()
+# At most this many runs keep a replay history, and a finished run's history is
+# dropped this long after its ``pipeline_complete`` (it is not needed once the
+# run is over; the stored run file is the record).
+_EVENT_HISTORY_MAX_RUNS = 50
+_EVENT_HISTORY_TTL_SECONDS = 3600.0
+# Subscribers per run; a further connection displaces the oldest one.
+_MAX_SSE_QUEUES_PER_RUN = 20
+
+
+def _drop_event_history(run_id: str, completion_event: dict) -> None:
+    """Forget ``run_id``'s history unless the run has produced events since."""
+    with _event_history_lock:
+        history = _event_history.get(run_id)
+        if history and history[-1] is completion_event:
+            del _event_history[run_id]
+
 
 # Reference to the main event loop — stored when the first SSE connection is made
 # so emit_cross_exam_event can safely call call_soon_threadsafe from worker threads.
@@ -2826,8 +3381,17 @@ def emit_cross_exam_event(run_id: str, event: dict) -> None:
     # Persist event to ring buffer so new SSE connections can replay history.
     with _event_history_lock:
         if run_id not in _event_history:
+            # Bound the number of runs too: the oldest run's history goes first.
+            while len(_event_history) >= _EVENT_HISTORY_MAX_RUNS:
+                _event_history.pop(next(iter(_event_history)), None)
             _event_history[run_id] = deque(maxlen=_EVENT_HISTORY_MAX)
         _event_history[run_id].append(event)
+    if event.get("type") == "pipeline_complete":
+        timer = threading.Timer(
+            _EVENT_HISTORY_TTL_SECONDS, _drop_event_history, args=(run_id, event)
+        )
+        timer.daemon = True
+        timer.start()
 
     queues = list(_event_queues.get(run_id, []))  # snapshot to avoid mutation during iteration
     if not queues:
@@ -2889,14 +3453,16 @@ async def _sse_generator(run_id: str, queue: asyncio.Queue):
             for past_event in history_snapshot:
                 yield f"data: {json.dumps(past_event, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'history_end'})}\n\n"
+            if history_snapshot[-1].get("type") == "pipeline_complete":
+                return  # a finished run has nothing more to stream
 
         while True:
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=30.0)
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-                # If complete or error, end the stream
-                if event.get("type") in ("complete", "error"):
+                # If complete, pipeline_complete or error, end the stream
+                if event.get("type") in ("complete", "error", "pipeline_complete"):
                     break
             except asyncio.TimeoutError:
                 # Send heartbeat to keep connection alive
@@ -2926,8 +3492,17 @@ async def stream_cross_examination(run_id: str):
     except RuntimeError:
         pass
 
+    _require_safe_id(run_id, "run_id")
+
     queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-    _event_queues[run_id].append(queue)
+    subscribers = _event_queues[run_id]
+    while len(subscribers) >= _MAX_SSE_QUEUES_PER_RUN:
+        oldest = subscribers.pop(0)
+        try:  # tell the displaced viewer's generator to finish
+            oldest.put_nowait({"type": "error", "message": "superseded by a newer connection"})
+        except asyncio.QueueFull:
+            pass
+    subscribers.append(queue)
 
     return StreamingResponse(
         _sse_generator(run_id, queue),
@@ -2954,7 +3529,10 @@ async def inject_human_message(run_id: str, body: dict, request: Request):
     user_id, role = _resolve_authenticated_user(request)
 
     with _phoenix_report_span("report_inject_human", {"run_id": run_id}):
-        message = body.get("message", "").strip()
+        message = body.get("message", "") if isinstance(body, dict) else None
+        if not isinstance(message, str):
+            raise HTTPException(status_code=400, detail="'message' must be a string")
+        message = message.strip()
 
         if not message:
             raise HTTPException(status_code=400, detail="Missing 'message' field")
@@ -3061,7 +3639,7 @@ async def get_crossexam_history():
         )
     except Exception as e:
         logger.error(f"Failed to load crossexam history: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/crossexam/history/{record_id}")
@@ -3078,7 +3656,7 @@ async def get_crossexam_record(record_id: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/crossexam/history/{record_id}/export/{fmt}")
@@ -3124,7 +3702,7 @@ async def export_crossexam_record(
     except ImportError:
         raise HTTPException(status_code=500, detail="Export dependencies not available")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 # ============================================================
@@ -3149,6 +3727,22 @@ async def export_deep_report(
         raise HTTPException(status_code=400, detail="Format must be 'word' or 'excel'")
 
     table = await _load_table(run_id)
+    # Interaction log, cross-exam record and the docx / xlsx build: blocking
+    # work, done in a worker thread (see export_report).
+    _content, content_type, dl_filename = await asyncio.to_thread(
+        _build_deep_export, table, run_id, fmt, lang
+    )
+    import io as _io
+
+    return StreamingResponse(
+        _io.BytesIO(_content),
+        media_type=content_type,
+        headers={"Content-Disposition": f'attachment; filename="{dl_filename}"'},
+    )
+
+
+def _build_deep_export(table: ComparisonTable, run_id: str, fmt: str, lang: str):
+    """Build the full (deep) report; returns ``(bytes, content_type, filename)`` (sync)."""
     flat_rows = table.to_flat_rows(lang=lang)
     summary = table.summary()
 
@@ -3248,17 +3842,13 @@ async def export_deep_report(
             except OSError:
                 pass
 
-        return StreamingResponse(
-            _io.BytesIO(_content),
-            media_type=content_type,
-            headers={"Content-Disposition": f'attachment; filename="{dl_filename}"'},
-        )
+        return _content, content_type, dl_filename
 
     except ImportError:
         raise HTTPException(status_code=500, detail="Export dependencies not available")
     except Exception as e:
-        logger.error(f"Deep report export failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Deep report export failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # ============================================================
@@ -3279,7 +3869,7 @@ async def get_meta_analysis():
             )
         return JSONResponse(content={"available": True, **result.to_dict()})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/crossexam/meta-analysis/export/{fmt}")
@@ -3327,12 +3917,13 @@ async def export_meta_analysis(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/{run_id}/interactions")
 async def get_interaction_log(run_id: str):
     """Get all LLM interaction logs for a pipeline run."""
+    _require_safe_id(run_id, "run_id")  # becomes <run_id>_interactions.json
     try:
         from src.database.interaction_log import load_interaction_log
 
@@ -3341,7 +3932,7 @@ async def get_interaction_log(run_id: str):
             return JSONResponse(content={"available": False, "interactions": []})
         return JSONResponse(content={"available": True, **ilog.to_dict()})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 # ============================================================
@@ -3359,8 +3950,22 @@ async def set_phase_config(request: Request):
     global _custom_skip_phases
     try:
         body = await request.json()
-        requested = body.get("skip_phases", [])
+        requested = body.get("skip_phases", []) if isinstance(body, dict) else None
+        # A list of strings only: an unhashable item made "p in …" a 500.
+        if not isinstance(requested, list) or not all(isinstance(p, str) for p in requested):
+            raise HTTPException(status_code=400, detail="'skip_phases' must be a list of strings")
         validated = [p for p in requested if p in SKIPPABLE_PHASES]
+        # Skipping phases changes how every later run is analysed.
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_PHASE_CONFIG_CHANGE",
+            run_id="settings",
+            row_id="custom_skip_phases",
+            user_id=user_id,
+            role=role,
+            before={"skip_phases": list(_custom_skip_phases)},
+            after={"skip_phases": validated},
+        )
         _custom_skip_phases = validated
         try:
             from src.utils.app_settings import set_app_setting
@@ -3369,8 +3974,10 @@ async def set_phase_config(request: Request):
         except Exception:
             pass
         return JSONResponse(content={"skip_phases": _custom_skip_phases})
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/phase-config")
@@ -3389,14 +3996,63 @@ def get_custom_skip_phases() -> list[str]:
 # ============================================================
 
 
+# Default when the toggle was never saved.  Must equal the default every
+# reader uses (app.py's daily-audit scheduler, run_daily_audit's
+# mdsap_enabled=False): with True here the page showed MDSAP verification
+# switched ON while every audit ran with it OFF.
+_MDSAP_VERIFY_DEFAULT = False
+
+
 def _load_mdsap_from_settings() -> bool:
     """Load MDSAP verify state from persisted app settings."""
     try:
         from src.utils.app_settings import get_app_setting
 
-        return bool(get_app_setting("mdsap_verify_enabled", True))
+        return bool(get_app_setting("mdsap_verify_enabled", _MDSAP_VERIFY_DEFAULT))
     except Exception:
-        return True
+        return _MDSAP_VERIFY_DEFAULT
+
+
+def _daily_audit_kwargs(incomplete_countries: Optional[list] = None) -> dict:
+    """Settings-dependent keyword arguments of EVERY ``run_daily_audit`` call here.
+
+    The feedback re-evaluation used to call it without ``mdsap_enabled`` /
+    ``incomplete_countries``, so its score was computed under other settings
+    than the audit it re-evaluated.  No ``store=``: the audit picks the daily
+    cross-exam store itself (passing the pipeline store was wrong).
+    """
+    return {
+        "incomplete_countries": list(incomplete_countries or []),
+        "mdsap_enabled": _load_mdsap_from_settings(),
+    }
+
+
+def _is_daily_audit_error(exc: BaseException) -> bool:
+    try:
+        from src.analysis.daily_audit import DailyAuditError
+    except Exception:  # older daily_audit without the class
+        return False
+    return isinstance(exc, DailyAuditError)
+
+
+def _daily_audit_failure(exc: BaseException) -> Optional[JSONResponse]:
+    """HTTP 502 ``{"failed": true, "error": …}`` for a failed audit / review.
+
+    ``run_daily_audit`` / ``run_daily_sampling_crossexam`` /
+    ``run_10day_meta_review`` raise ``DailyAuditError`` when the model call
+    failed or its reply held no usable score: nothing was saved, and the page
+    shows the reason (the message is written by daily_audit for the user and
+    holds no secrets).  Any other exception → None (the caller answers 500).
+    """
+    if not _is_daily_audit_error(exc):
+        return None
+    logger.warning(f"Daily audit / meta review failed: {exc}")
+    # ``detail`` is the key the page's ``apiFetch`` shows; ``error`` is kept
+    # for existing callers.
+    return JSONResponse(
+        status_code=502,
+        content={"failed": True, "error": str(exc), "detail": str(exc)},
+    )
 
 
 _mdsap_verify_enabled: bool = _load_mdsap_from_settings()
@@ -3422,7 +4078,18 @@ async def set_mdsap_verify(request: Request):
     global _mdsap_verify_enabled
     try:
         body = await request.json()
-        _mdsap_verify_enabled = bool(body.get("enabled", True))
+        new_value = bool(body.get("enabled", True))
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_MDSAP_VERIFY_TOGGLE",
+            run_id="settings",
+            row_id="mdsap_verify_enabled",
+            user_id=user_id,
+            role=role,
+            before={"enabled": _mdsap_verify_enabled},
+            after={"enabled": new_value},
+        )
+        _mdsap_verify_enabled = new_value
         try:
             from src.utils.app_settings import set_app_setting
 
@@ -3430,14 +4097,21 @@ async def set_mdsap_verify(request: Request):
         except Exception:
             pass
         return JSONResponse(content={"enabled": _mdsap_verify_enabled})
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"MDSAP toggle failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @report_router.get("/crossref/mdsap-verify")
 async def get_mdsap_verify():
-    """Get current MDSAP cross-examination verification state."""
-    return JSONResponse(content={"enabled": _mdsap_verify_enabled})
+    """Get current MDSAP cross-examination verification state.
+
+    Read through the same helper (same default) the daily audit uses, so the
+    page never shows a state the audit does not run with.
+    """
+    return JSONResponse(content={"enabled": _load_mdsap_from_settings()})
 
 
 # ============================================================
@@ -3461,7 +4135,7 @@ async def get_daily_audit_history(limit: int = Query(30, ge=1, le=365)):
     except ImportError:
         return JSONResponse(content={"records": [], "count": 0})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.post("/daily-audit/run")
@@ -3479,9 +4153,19 @@ async def run_daily_audit_endpoint(request: Request):
             run_daily_audit,
             run_daily_sampling_crossexam,
         )
-        from src.database.crossexam_store import get_crossexam_store
         from src.services.regulatory_crawler import check_regulation_freshness
-        from src.utils.app_settings import get_app_setting
+
+        # A daily audit creates new audit records: record who triggered it.
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_DAILY_AUDIT_RUN",
+            run_id="daily-audit",
+            row_id="",
+            user_id=user_id,
+            role=role,
+            before={},
+            after={"triggered": True},
+        )
 
         # Step 0: Pre-cross-examination regulation freshness check
         # Requirement: 交叉詰問前要確認當前當作基準的ISO 13485與MDSAP為最新版
@@ -3499,7 +4183,6 @@ async def run_daily_audit_endpoint(request: Request):
 
         # Get LLM completion function from app state
         llm_fn = _get_llm_completion_fn(request)
-        store = get_crossexam_store()
 
         # Get user language and model name
         lang = "zh-TW"
@@ -3513,30 +4196,34 @@ async def run_daily_audit_endpoint(request: Request):
         except Exception:
             pass
 
-        # Read MDSAP toggle state from persistent app settings
-        mdsap_on = get_app_setting("mdsap_verify_enabled", False)
+        # MDSAP toggle + incomplete countries: one helper for every audit call.
+        country_data = freshness.get("country_completeness", {}) or {}
+        audit_kwargs = _daily_audit_kwargs(country_data.get("incomplete_countries", []))
+        mdsap_on = audit_kwargs["mdsap_enabled"]
 
-        # Extract incomplete country data from freshness check
-        _incomplete_countries: list[str] = []
-        country_data = freshness.get("country_completeness", {})
-        _incomplete_countries = country_data.get("incomplete_countries", [])
+        # The three steps below are synchronous and make many LLM calls (several
+        # minutes).  Run directly in this coroutine they froze the whole server
+        # — chat sessions, SSE streams, every other request — until the audit
+        # was done, so each runs in a worker thread.
 
         # Step 1: Run daily sampling cross-exam (Phase 5 on 20% sample)
         # This produces fresh DailyCrossExamStore records with correct MDSAP flag
-        sampling_record = run_daily_sampling_crossexam(
+        await asyncio.to_thread(
+            run_daily_sampling_crossexam,
             llm_completion_fn=llm_fn,
             model=model_name,
             mdsap_enabled=mdsap_on,
             lang=lang,
         )
 
-        # Step 2: Run daily audit (Dim A + Dim B evaluation)
-        result = run_daily_audit(
+        # Step 2: Run daily audit (Dim A + Dim B evaluation).  No store= here:
+        # the audit reads the DAILY cross-exam store by itself; the pipeline
+        # store passed before made every API-triggered audit fail.
+        result = await asyncio.to_thread(
+            run_daily_audit,
             llm_completion_fn=llm_fn,
             lang=lang,
-            store=store,
-            incomplete_countries=_incomplete_countries,
-            mdsap_enabled=mdsap_on,
+            **audit_kwargs,
         )
 
         # Check for deviation and send Chainlit announcement if needed
@@ -3546,7 +4233,9 @@ async def run_daily_audit_endpoint(request: Request):
         # Auto-trigger meta review if 10+ daily records since last meta review
         meta_auto = None
         try:
-            meta_auto = _maybe_auto_trigger_meta_review(llm_fn, lang)
+            meta_auto = await asyncio.to_thread(
+                _maybe_auto_trigger_meta_review, llm_fn, lang
+            )
         except Exception as e:
             logger.warning(f"Auto meta-review trigger failed (non-fatal): {e}")
 
@@ -3568,13 +4257,17 @@ async def run_daily_audit_endpoint(request: Request):
             response["meta_review_auto_triggered"] = True
             response["meta_review_summary"] = meta_auto
         return JSONResponse(content=response)
+    except HTTPException:
+        raise
     except ImportError as e:
-        raise HTTPException(
-            status_code=501, detail=f"Daily audit module not available: {e}"
-        )
+        logger.error(f"Daily audit module not available: {e}")
+        raise HTTPException(status_code=501, detail="Daily audit module not available")
     except Exception as e:
-        logger.error(f"Daily audit failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        failure = _daily_audit_failure(e)
+        if failure is not None:
+            return failure
+        logger.exception(f"Daily audit failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @report_router.get("/regulation-freshness")
@@ -3587,7 +4280,7 @@ async def check_freshness_endpoint():
         return JSONResponse(content=result)
     except Exception as e:
         logger.error(f"Regulation freshness check failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/daily-audit/meta-review")
@@ -3607,7 +4300,7 @@ async def get_meta_review():
             content={"available": False, "message": "Module not available"}
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.post("/daily-audit/meta-review")
@@ -3615,6 +4308,17 @@ async def run_meta_review_endpoint(request: Request):
     """Trigger a 10-day meta review."""
     try:
         from src.analysis.daily_audit import run_10day_meta_review
+
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_META_REVIEW_RUN",
+            run_id="daily-audit",
+            row_id="meta-review",
+            user_id=user_id,
+            role=role,
+            before={},
+            after={"triggered": True},
+        )
 
         llm_fn = _get_llm_completion_fn(request)
 
@@ -3627,7 +4331,9 @@ async def run_meta_review_endpoint(request: Request):
         except Exception:
             pass
 
-        result = run_10day_meta_review(
+        # Synchronous LLM work → worker thread (see run_daily_audit_endpoint).
+        result = await asyncio.to_thread(
+            run_10day_meta_review,
             llm_completion_fn=llm_fn,
             lang=lang,
         )
@@ -3637,13 +4343,17 @@ async def run_meta_review_endpoint(request: Request):
             _send_meta_review_announcement(result)
 
         return JSONResponse(content=result.to_dict())
+    except HTTPException:
+        raise
     except ImportError as e:
-        raise HTTPException(
-            status_code=501, detail=f"Daily audit module not available: {e}"
-        )
+        logger.error(f"Daily audit module not available: {e}")
+        raise HTTPException(status_code=501, detail="Daily audit module not available")
     except Exception as e:
-        logger.error(f"Meta review failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        failure = _daily_audit_failure(e)
+        if failure is not None:
+            return failure
+        logger.exception(f"Meta review failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @report_router.get("/daily-audit/history/{audit_id}/export/{fmt}")
@@ -3687,7 +4397,7 @@ async def export_audit_record(audit_id: str, fmt: str, lang: str = Query(default
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/daily-audit/export/{fmt}")
@@ -3722,7 +4432,7 @@ async def export_latest_audit(fmt: str, lang: str = Query(default=DEFAULT_LANG))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/daily-audit/meta-review/export/{fmt}")
@@ -3757,7 +4467,7 @@ async def export_meta_review_report(fmt: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 # ============================================================
@@ -3773,12 +4483,25 @@ def _get_llm_completion_fn(request: Request):
     if llm_fn:
         return llm_fn
 
-    # Fallback: create a provider manager and use its completion method
+    # Fallback: create a provider manager and use its completion method.
+    # The key is the one the *requesting* user registered in their chat session
+    # (llm_providers.remember_user_api_key) — never a process-wide environment
+    # variable that the last user to type a key would have overwritten.  No
+    # registered key -> api_key=None -> the server's own configuration.
     try:
-        from src.llm_providers import create_provider_manager
+        from src.llm_providers import (
+            create_provider_manager,
+            get_default_provider,
+            get_user_api_key,
+        )
 
-        manager = create_provider_manager()
+        user_id, _role = _resolve_authenticated_user(request)
+        provider_id = get_default_provider()
+        api_key = get_user_api_key(user_id, provider_id) or None
+        manager = create_provider_manager(provider_id, api_key=api_key)
         return manager.completion
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(
             status_code=503,
@@ -3786,16 +4509,21 @@ def _get_llm_completion_fn(request: Request):
         )
 
 
-def _get_llm_completion_fn_standalone():
+def _get_llm_completion_fn_standalone(user_id: Optional[str] = None):
     """Get LLM completion function without a Request object.
 
     Used by background schedulers that don't have an active HTTP request.
     Creates an LLMProviderManager from saved user settings.
     Returns None if no LLM function is available.
+
+    ``user_id`` (optional): the authenticated user the work is done for; their
+    registered key (``llm_providers.get_user_api_key``) is used when present.
+    Otherwise ``api_key=None`` lets ``create_provider_manager`` use the key
+    scoped to the calling Chainlit context, or the server's own configuration.
     """
     try:
         from src.utils.user_settings import load_user_settings
-        from src.llm_providers import create_provider_manager
+        from src.llm_providers import create_provider_manager, get_user_api_key
 
         settings = load_user_settings()
         provider_id = settings.get("provider_id") if settings else None
@@ -3803,7 +4531,8 @@ def _get_llm_completion_fn_standalone():
             logger.debug("No provider_id in saved settings for standalone LLM fn")
             return None
 
-        manager = create_provider_manager(provider_id)
+        api_key = get_user_api_key(user_id or "", provider_id) or None
+        manager = create_provider_manager(provider_id, api_key=api_key)
         return manager.completion
     except Exception as e:
         logger.debug(f"Failed to create standalone LLM fn: {e}")
@@ -3825,26 +4554,31 @@ def _maybe_auto_trigger_meta_review(llm_fn, lang: str = "zh-TW") -> dict | None:
         run_10day_meta_review,
     )
 
-    daily_records = get_daily_audit_history(limit=30)
-    if len(daily_records) < 10:
+    # The meta review works on one result per date (the last 10 dates that
+    # have one), so the trigger counts DISTINCT audit dates: counting saved
+    # files fired after one busy day with ten audits.
+    daily_records = get_daily_audit_history(limit=365)
+    audit_dates = {str(getattr(r, "audit_date", "") or "") for r in daily_records}
+    audit_dates.discard("")
+    if len(audit_dates) < 10:
         return None
 
     # Check if a meta review has already been run that covers recent records
     latest_meta = get_latest_meta_review()
     if latest_meta:
-        # If the latest meta review's period_end covers the most recent daily record,
-        # no need to re-run. Only trigger if 10+ new records exist since last meta.
-        meta_end = latest_meta.period_end
-        records_since_meta = [r for r in daily_records if r.audit_date > meta_end]
-        if len(records_since_meta) < 10:
+        # Only trigger when 10+ new audit DATES exist since the last review.
+        meta_end = str(getattr(latest_meta, "period_end", "") or "")
+        dates_since_meta = {d for d in audit_dates if d > meta_end}
+        if len(dates_since_meta) < 10:
             return None
 
-    # We have >= 10 records since last meta review (or no prior meta review)
     logger.info(
-        "Auto-triggering 10-day meta review: %d daily records available",
-        len(daily_records),
+        "Auto-triggering 10-day meta review: %d audit dates available",
+        len(audit_dates),
     )
 
+    # May raise (DailyAuditError when the model reply is unusable): the caller
+    # logs it and the daily audit result is still returned.
     meta_result = run_10day_meta_review(
         llm_completion_fn=llm_fn,
         lang=lang,
@@ -3861,10 +4595,113 @@ def _maybe_auto_trigger_meta_review(llm_fn, lang: str = "zh-TW") -> dict | None:
         "period_end": meta_result.period_end,
         "avg_dim_a": meta_result.avg_dim_a,
         "avg_dim_b": meta_result.avg_dim_b,
-        "trend_analysis": meta_result.trend_analysis[:300],
-        "recommendations": meta_result.recommendations[:5],
-        "deviation_summary": meta_result.deviation_summary[:200],
+        # The model may return null for any of these (F15).
+        "trend_analysis": (meta_result.trend_analysis or "")[:300],
+        "recommendations": list(meta_result.recommendations or [])[:5],
+        "deviation_summary": (meta_result.deviation_summary or "")[:200],
     }
+
+
+# Strong references to announcement tasks that are still running.  The event
+# loop only keeps a weak reference to a task, so one that nobody holds can be
+# garbage-collected before it has sent its message.
+_announcement_tasks: set = set()
+
+
+def _announcement_done(what: str, task) -> None:
+    """Done-callback: drop the reference and log a failure (never raises)."""
+    _announcement_tasks.discard(task)
+    try:
+        if task.cancelled():
+            logger.warning("%s announcement was cancelled before it was sent", what)
+            return
+        exc = task.exception()
+    except Exception as cb_exc:  # pragma: no cover - defensive
+        logger.warning("%s announcement: could not read the outcome: %s", what, cb_exc)
+        return
+    if exc is not None:
+        logger.warning("%s announcement failed: %s", what, exc)
+
+
+def _announcement_target():
+    """``(loop, context)`` the registered chat sender belongs to, or ``(None, None)``.
+
+    ``pipeline_runner`` records both when a chat session registers its
+    ``send_message_fn``: the event loop the session lives on, and a copy of the
+    context variables of that moment (Chainlit finds the session a message
+    belongs to through a context variable, not through the function).
+    """
+    try:
+        from src.analysis import pipeline_runner as _pr
+
+        return (
+            getattr(_pr, "_pipeline_send_loop", None),
+            getattr(_pr, "_pipeline_send_context", None),
+        )
+    except Exception:
+        return None, None
+
+
+def _dispatch_announcement(send_fn, msg: str, what: str) -> bool:
+    """Send a chat announcement in the background.  Returns True if scheduled.
+
+    ``send_fn`` is the coroutine function of the Chainlit session that started
+    the last pipeline run.
+
+    The old code used ``asyncio.get_event_loop()`` + ``ensure_future()``, which
+    lost the announcement in every case that matters:
+
+    * these functions are reached from worker threads (the daily audit and the
+      meta review run in ``asyncio.to_thread``), where ``get_event_loop()``
+      raises — swallowed as a warning, nothing sent;
+    * on the loop the task was referenced by nobody, so it could be
+      garbage-collected unsent and a failure only surfaced as "Task exception
+      was never retrieved";
+    * from a report-API request the task ran without the chat session's
+      context variables, so Chainlit could not tell which session to send to.
+
+    Now the coroutine is started on the loop the sender belongs to (from any
+    thread), inside the context recorded with it; the task is kept until it is
+    done and its outcome is logged.  Without a usable loop the announcement is
+    skipped with a log line — never run on a second, private event loop.
+    """
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+
+    loop, ctx = _announcement_target()
+    if loop is None or loop.is_closed():
+        loop, ctx = running, None  # nothing recorded: the loop we are on, if any
+    if loop is None or (loop is not running and not loop.is_running()):
+        logger.warning(
+            "%s announcement not sent: the chat session's event loop is not available",
+            what,
+        )
+        return False
+
+    def _start() -> None:
+        try:
+            if ctx is not None:
+                # A private copy per task: tasks must not share one Context.
+                task = loop.create_task(send_fn(msg), context=ctx.copy())
+            else:
+                task = loop.create_task(send_fn(msg))
+        except Exception as exc:
+            logger.warning("%s announcement could not be started: %s", what, exc)
+            return
+        _announcement_tasks.add(task)
+        task.add_done_callback(lambda t: _announcement_done(what, t))
+
+    if loop is running:
+        _start()
+    else:
+        try:
+            loop.call_soon_threadsafe(_start)
+        except RuntimeError as exc:  # loop closed between the check and the call
+            logger.warning("%s announcement not sent: %s", what, exc)
+            return False
+    return True
 
 
 def _send_deviation_announcement(result) -> None:
@@ -3877,8 +4714,6 @@ def _send_deviation_announcement(result) -> None:
             logger.info("No Chainlit send_fn available for deviation alert")
             return
 
-        import asyncio
-
         msg = (
             f"\n\n⚠️ **稽核分數差異警告**\n\n"
             f"每日稽核分數出現偏差，請注意以下細節：\n"
@@ -3890,11 +4725,7 @@ def _send_deviation_announcement(result) -> None:
             f"如您有任何意見，請在此提出。\n"
         )
 
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.ensure_future(send_fn(msg))
-        else:
-            loop.run_until_complete(send_fn(msg))
+        _dispatch_announcement(send_fn, msg, "Deviation")
     except Exception as e:
         logger.warning(f"Failed to send deviation announcement: {e}")
 
@@ -3908,22 +4739,16 @@ def _send_meta_review_announcement(result) -> None:
         if send_fn is None:
             return
 
-        import asyncio
-
         msg = (
             f"\n\n🧠 **10日總檢報告**\n\n"
             f"過去 10 天的稽核結果已完成總檢：\n"
             f"- 平均 Dim A (法規準確度): {result.avg_dim_a:.0f}/100\n"
             f"- 平均 Dim B (交叉詰問品質): {result.avg_dim_b:.0f}/100\n"
-            f"\n{result.deviation_summary}\n\n"
+            f"\n{result.deviation_summary or ''}\n\n"
             f"如您有任何意見或建議，請在此提出。\n"
         )
 
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.ensure_future(send_fn(msg))
-        else:
-            loop.run_until_complete(send_fn(msg))
+        _dispatch_announcement(send_fn, msg, "Meta review")
     except Exception as e:
         logger.warning(f"Failed to send meta review announcement: {e}")
 
@@ -3952,6 +4777,17 @@ async def submit_feedback(request: Request):
 
             from src.analysis.daily_audit import save_feedback
 
+            user_id, role = _resolve_authenticated_user(request)
+            _audit_report_write(
+                action="REPORT_AUDIT_FEEDBACK_CREATE",
+                run_id="daily-audit",
+                row_id=str(target_id or ""),
+                user_id=user_id,
+                role=role,
+                before={},
+                after={"audit_type": audit_type, "feedback_text": feedback_text},
+            )
+
             fb = save_feedback(
                 audit_type=audit_type, target_id=target_id, feedback_text=feedback_text
             )
@@ -3976,7 +4812,7 @@ async def submit_feedback(request: Request):
             raise
         except Exception as e:
             logger.error(f"Submit feedback failed: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e)
 
 
 @report_router.get("/daily-audit/feedback")
@@ -3995,7 +4831,7 @@ async def list_feedback():
     except ImportError:
         return JSONResponse(content={"records": [], "total": 0})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.put("/daily-audit/feedback/{feedback_id}")
@@ -4006,8 +4842,25 @@ async def update_feedback_endpoint(feedback_id: str, request: Request):
         new_text = body.get("feedback_text", "").strip()
         if not new_text:
             raise HTTPException(status_code=400, detail="feedback_text is required")
+        _require_safe_id(feedback_id, "feedback_id")
 
-        from src.analysis.daily_audit import update_feedback
+        from src.analysis.daily_audit import get_feedback_by_id, update_feedback
+
+        previous = get_feedback_by_id(feedback_id)
+        if previous is None or previous.status == "deleted":
+            raise HTTPException(
+                status_code=404, detail=f"Feedback {feedback_id} not found"
+            )
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_AUDIT_FEEDBACK_UPDATE",
+            run_id="daily-audit",
+            row_id=feedback_id,
+            user_id=user_id,
+            role=role,
+            before={"feedback_text": previous.feedback_text},
+            after={"feedback_text": new_text},
+        )
 
         fb = update_feedback(feedback_id, new_text)
         if fb is None:
@@ -4019,14 +4872,31 @@ async def update_feedback_endpoint(feedback_id: str, request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.delete("/daily-audit/feedback/{feedback_id}")
-async def delete_feedback_endpoint(feedback_id: str):
+async def delete_feedback_endpoint(feedback_id: str, request: Request):
     """Delete (soft) a feedback record."""
     try:
-        from src.analysis.daily_audit import delete_feedback
+        _require_safe_id(feedback_id, "feedback_id")
+        from src.analysis.daily_audit import delete_feedback, get_feedback_by_id
+
+        previous = get_feedback_by_id(feedback_id)
+        if previous is None:
+            raise HTTPException(
+                status_code=404, detail=f"Feedback {feedback_id} not found"
+            )
+        user_id, role = _resolve_authenticated_user(request)
+        _audit_report_write(
+            action="REPORT_AUDIT_FEEDBACK_DELETE",
+            run_id="daily-audit",
+            row_id=feedback_id,
+            user_id=user_id,
+            role=role,
+            before={"status": previous.status},
+            after={"status": "deleted"},
+        )
 
         ok = delete_feedback(feedback_id)
         if not ok:
@@ -4037,7 +4907,7 @@ async def delete_feedback_endpoint(feedback_id: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e)
 
 
 @report_router.get("/daily-audit/feedback/export/{fmt}")
@@ -4108,9 +4978,13 @@ async def export_feedback_records(fmt: str):
                 "重新評估分數",
                 "重新評估 ID",
             ]
+            from src.utils.export_safe import neutralise_formulas, xl_row
+
             ws.append(headers)
             for fb in records:
-                ws.append(
+                # Feedback text is typed by users: cleaned for openpyxl here,
+                # formulas neutralised for the whole workbook before saving.
+                ws.append(xl_row(
                     [
                         fb.feedback_id,
                         fb.audit_type,
@@ -4124,7 +4998,7 @@ async def export_feedback_records(fmt: str):
                         else "",
                         fb.re_evaluation_id or "",
                     ]
-                )
+                ))
             # Auto-width
             from openpyxl.utils import get_column_letter as _get_col_letter_fb
             for idx, col in enumerate(ws.columns, 1):
@@ -4140,7 +5014,8 @@ async def export_feedback_records(fmt: str):
             except Exception:
                 pass
             filepath = EXPORT_DIR / f"feedback_records_{ts}.xlsx"
-            wb.save(str(filepath))
+            neutralise_formulas(wb)
+            safe_save_binary(filepath, wb.save)
             content_type = (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
@@ -4150,8 +5025,8 @@ async def export_feedback_records(fmt: str):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Export feedback failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Export feedback failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 async def _run_reeval_with_feedback(
@@ -4176,10 +5051,18 @@ async def _run_reeval_with_feedback(
             )
 
             feedback_ctx = get_active_feedback_context()
-            result = run_daily_audit(
+            # Same settings as the audit being re-evaluated (F12): MDSAP
+            # toggle and that audit's incomplete-country list.
+            audit_kwargs = _daily_audit_kwargs(
+                _audit_incomplete_countries(getattr(fb, "target_id", ""))
+            )
+            # Synchronous LLM work → worker thread (see run_daily_audit_endpoint).
+            result = await asyncio.to_thread(
+                run_daily_audit,
                 llm_completion_fn=llm_fn,
                 lang=lang,
                 feedback_context=feedback_ctx,
+                **audit_kwargs,
             )
             # Update the feedback record with re-evaluation result
             fb.re_evaluation_id = result.audit_id
@@ -4202,7 +5085,8 @@ async def _run_reeval_with_feedback(
             )
 
             feedback_ctx = get_active_feedback_context()
-            result = run_10day_meta_review(
+            result = await asyncio.to_thread(
+                run_10day_meta_review,
                 llm_completion_fn=llm_fn,
                 lang=lang,
                 feedback_context=feedback_ctx,
@@ -4220,8 +5104,29 @@ async def _run_reeval_with_feedback(
                 "avg_dim_b": result.avg_dim_b,
             }
     except Exception as e:
+        # D2: the failure is returned, not swallowed into None (which the page
+        # could not tell apart from "no re-evaluation").  Success keeps its
+        # shape; a failure is {"failed": True, "error": <reason>}.  Only a
+        # DailyAuditError message (written for the user) is passed on.
         logger.warning(f"Re-evaluation failed: {e}")
-        return None
+        reason = str(e) if _is_daily_audit_error(e) else "Re-evaluation failed"
+        return {"failed": True, "error": reason}
+    return None
+
+
+def _audit_incomplete_countries(audit_id: str) -> list:
+    """``incomplete_countries`` of the stored daily audit ``audit_id`` ([] if unknown)."""
+    if not audit_id:
+        return []
+    try:
+        from src.analysis.daily_audit import get_daily_audit_history
+
+        for record in get_daily_audit_history(limit=365):
+            if getattr(record, "audit_id", None) == audit_id:
+                return list(getattr(record, "incomplete_countries", None) or [])
+    except Exception as e:
+        logger.debug(f"Could not read audit {audit_id}: {e}")
+    return []
 
 
 # ============================================================
@@ -4242,11 +5147,56 @@ async def post_resume_trigger(body: _ResumeTriggerRequest):
     (within a 60-second window) and auto-initiates the resume flow so the user
     does not have to type anything.
     """
+    # on_chat_start later opens data/analysis_pipeline/<run_id>.json for it.
+    run_id = _require_safe_id(body.run_id.strip(), "run_id")
     _pending_path = Path("data/.pending_resume_request.json")
     _pending_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"run_id": body.run_id.strip(), "ts": time.time()}
+    payload = {"run_id": run_id, "ts": time.time()}
     try:
-        _pending_path.write_text(json.dumps(payload), encoding="utf-8")
+        # Atomic: on_chat_start may read the file while it is being written.
+        from src.utils.safe_io import atomic_write_json
+
+        atomic_write_json(_pending_path, payload)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not write trigger file: {exc}")
     return {"ok": True, "run_id": payload["run_id"]}
+
+
+# ============================================================
+# Route order
+# ============================================================
+# Starlette tries routes in declaration order and takes the first whose path
+# pattern matches, so a parameterised route declared earlier hides a literal
+# route declared later.  That had happened three times in this file:
+#
+#   GET /phase-config              was answered by GET /{run_id}
+#   GET /regulation-freshness      was answered by GET /{run_id}
+#   GET /daily-audit/export/{fmt}  was answered by GET /{run_id}/export/{fmt}
+#
+# (each returned 404 "Run '<name>' not found", so e.g. "export the latest daily
+# audit" in the report page never worked).  Rather than depending on where a
+# handler happens to sit in a 4,000-line file, the routes are ordered once
+# here: position by position, a literal path segment is tried before a partly
+# literal one ("deep_{fmt}") and that before a pure parameter ("{run_id}").
+# The sort is stable, so routes of equal shape keep their declaration order.
+
+
+def _route_specificity(route) -> tuple:
+    """Sort key for :func:`_prioritise_static_routes` (smaller = tried first)."""
+    key = []
+    for segment in str(getattr(route, "path", "") or "").strip("/").split("/"):
+        if "{" not in segment:
+            key.append(0)  # literal
+        elif segment.startswith("{") and segment.endswith("}") and segment.count("{") == 1:
+            key.append(2)  # pure parameter
+        else:
+            key.append(1)  # partly literal
+    return tuple(key)
+
+
+def _prioritise_static_routes(router: APIRouter) -> None:
+    """Order ``router.routes`` so that no route is hidden by a more general one."""
+    router.routes.sort(key=_route_specificity)
+
+
+_prioritise_static_routes(report_router)

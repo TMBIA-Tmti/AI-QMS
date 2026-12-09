@@ -37,6 +37,30 @@ logging.basicConfig(
 logger = logging.getLogger("pipeline")
 
 
+def _resolve_api_key(provider_id: str) -> "str | None":
+    """Key from the provider's environment variable, else a hidden prompt.
+
+    There is deliberately no --api-key option: argv ends up in shell history
+    and in the process list.  Local providers need no key.
+    """
+    import os
+
+    from src.llm_providers import DEFAULT_PROVIDERS
+
+    cfg = DEFAULT_PROVIDERS.get(provider_id, {})
+    if cfg.get("is_local", False):
+        return None
+    env_name = cfg.get("env_key_name") or ""
+    key = os.environ.get(env_name, "").strip() if env_name else ""
+    if key:
+        return key
+    if sys.stdin is not None and sys.stdin.isatty():
+        import getpass
+
+        return getpass.getpass(f"API key for {provider_id}: ").strip() or None
+    return None
+
+
 async def _run_pipeline(args: argparse.Namespace) -> None:
     t_start = time.time()
 
@@ -72,7 +96,9 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
 
         crawler = AsyncRegulatoryUpdateCrawler()
         try:
-            raw_results = await crawler.crawl_regions(regions)
+            # crawl_selected_regions returns {"results": [...], "summary": {...}}
+            crawl_out = await crawler.crawl_selected_regions(regions)
+            raw_results = crawl_out.get("results", [])
         finally:
             await crawler.close()
 
@@ -103,9 +129,10 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
 
         # Set up LLM
         try:
-            from src.llm_providers import create_provider_manager, setup_api_key
-            setup_api_key(args.provider, args.api_key or "")
-            manager = create_provider_manager(args.provider)
+            from src.llm_providers import create_provider_manager
+            manager = create_provider_manager(
+                args.provider, api_key=_resolve_api_key(args.provider)
+            )
             is_local = manager.current_provider.get("is_local", False)
         except Exception as exc:
             logger.error(f"Failed to initialise LLM provider '{args.provider}': {exc}")
@@ -200,10 +227,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model", default="default",
         help='LLM model name (default: "default" — uses provider default)'
-    )
-    parser.add_argument(
-        "--api-key", default="", metavar="KEY",
-        help="API key for cloud provider (or set via environment variable)"
     )
     parser.add_argument(
         "--skip-crawl", action="store_true",

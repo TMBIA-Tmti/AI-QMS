@@ -5,7 +5,8 @@ AI-QMS — Compliance Rules (Multi-Regulation Cross-Reference)
 Multi-regulation compliance baseline for medical device QMS analysis.
 
 Architecture (3 layers):
-  Layer 1: ISO 13485:2016 base checklist (71 clauses) — the universal baseline
+  Layer 1: ISO 13485:2016 base checklist (67 clauses, numbered as in the
+           standard — see clause_numbering.py) — the universal baseline
   Layer 2: Country-specific regulation profiles (predefined + crawlable)
            Each profile contains:
              - iso_mapped: which ISO 13485 clauses this regulation covers
@@ -31,9 +32,21 @@ Currently supported standards:
 from typing import Optional
 from dataclasses import dataclass, field
 from enum import Enum
+import copy
 import json
+import logging
 import os
+import re
+import threading
 from datetime import datetime
+
+from src.analysis.clause_numbering import (
+    CHECKLIST_NUMBERING_VERSION,
+    CLAUSES_NEW_IN_2016_NUMBERING,
+    ISO_13485_2016_CLAUSES,
+    checklist_key_for,
+    uses_legacy_numbering,
+)
 
 __all__ = [
     # Existing API
@@ -75,7 +88,12 @@ __all__ = [
     "get_applicable_standards",
     "adjust_standard_clause_mapping",
     "get_audit_question",
+    # ISO 13485:2016 numbering guard (2026-12)
+    "validate_checklist_numbering",
+    "CHECKLIST_NUMBERING_VERSION",
 ]
+
+_logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -83,6 +101,19 @@ __all__ = [
 # ============================================================
 
 from datetime import date as _date
+import hashlib as _hashlib
+
+
+def _stable_doc_offset(doc_id: str) -> int:
+    """Return a process-independent 0..999 offset for ``doc_id``.
+
+    The built-in ``hash()`` of a ``str`` is salted per interpreter process
+    (PYTHONHASHSEED), so using it made the same document receive a different
+    audit question after every restart.  A SHA-256 digest is stable across
+    processes, machines and Python versions.
+    """
+    digest = _hashlib.sha256(str(doc_id).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % 1000
 
 
 def get_audit_question(
@@ -106,8 +137,10 @@ def get_audit_question(
 
     If the selected-language pool has multiple entries, rotates through them
     deterministically using *seed* (default: today's date as YYYYMMDD int).
-    If *doc_id* is provided, its hash is mixed into the seed so that
-    different documents on the same day receive different questions.
+    If *doc_id* is provided, a stable SHA-256 based offset of it is mixed
+    into the seed so that different documents on the same day receive
+    different questions, while the same document always gets the same
+    question for a given seed (independent of PYTHONHASHSEED / restarts).
 
     Args:
         clause: A single entry from ISO_13485_CHECKLIST or a delta-question dict.
@@ -155,7 +188,7 @@ def get_audit_question(
         if seed is None:
             seed = int(_date.today().strftime("%Y%m%d"))
         if doc_id:
-            seed = seed + abs(hash(doc_id)) % 1000
+            seed = seed + _stable_doc_offset(doc_id)
         return questions[seed % len(questions)]
     if questions:
         return questions[0]
@@ -352,8 +385,67 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
     },
     "4.2.3": {
+        # Was "4.2.5" before the 2026-12 ISO 13485:2016 renumbering.
+        "title": "醫療器材檔案",
+        "title_en": "Medical device file",
+        "title_ja": "医療機器ファイル",
+        "audit_impact": "critical",
+        "audit_question": (
+            "組織是否為每一醫療器材類型或醫療器材族建立並維持醫療器材檔案，"
+            "包含或引用產生的文件以展示符合本標準要求及適用法規要求？"
+        ),
+        "audit_questions": [
+            (
+                "組織是否為每一醫療器材類型或醫療器材族建立並維持醫療器材檔案，"
+                "包含或引用產生的文件以展示符合本標準要求及適用法規要求？"
+            ),
+            "醫療器材檔案的完整性如何定期確認？若發現文件缺失，其偵測與補救機制為何？",
+            "依 ISO 13485:2016 §4.2.3，醫療器材檔案是否涵蓋每一器材類型或族，且包含或引用所有必要文件以展示法規符合性？",
+            "醫療器材檔案的索引目錄是否維持最新狀態？是否有定期完整性審查（如年度）的紀錄？",
+            "當產品發生設計變更時，醫療器材檔案的更新責任人與更新時限如何界定？是否有相關追蹤機制？",
+            "醫療器材檔案中的技術文件是否足以使主管機關進行符合性評估？曾被外部查廠機構指出的文件缺失為何？",
+            "電子化醫療器材檔案的存取控制與版本管理機制為何？離職人員的存取權限如何及時撤銷？",
+        ],
+        "expected_evidence": [
+            "醫療器材檔案 (Device Master Record / Technical File)",
+            "產品規格書",
+            "適用法規要求清單",
+        ],
+        "audit_question_en": "Has the organization established and maintained a medical device file for each type or family of medical device, containing or referencing documents generated to demonstrate conformity to the requirements of this standard and compliance with applicable regulatory requirements?",
+        "audit_question_ja": "組織は、医療機器の種類又はファミリごとに、本規格の要求事項への適合及び適用される規制要求事項への適合を実証するために作成された文書を含む又は参照する医療機器ファイルを確立し維持しているか？",
+        "audit_questions_en": [
+            "Has the organization established and maintained a medical device file for each type or family of medical device, containing or referencing documents generated to demonstrate conformity to the requirements of this standard and compliance with applicable regulatory requirements?",
+            "How is the completeness of the medical device file periodically confirmed? What are the detection and remediation mechanisms if document gaps are found?",
+            "Per ISO 13485:2016 §4.2.3, does the medical device file cover each device type or family, and include or reference all necessary documents to demonstrate regulatory compliance?",
+            "Is the index table of the medical device file kept up to date? Are there records of periodic completeness reviews (e.g., annual)?",
+            "When a product design change occurs, how are the person responsible for updating the medical device file and the update deadline defined? Is there a related tracking mechanism?",
+            "Are the technical documents in the medical device file sufficient for regulatory authorities to conduct conformity assessment? What document gaps have been identified by external audit agencies?",
+            "What is the access control and version management mechanism for electronic medical device files? How is access permission of departed personnel revoked promptly?",
+        ],
+        "audit_questions_ja": [
+            "組織は、医療機器の種類又はファミリごとに、本規格の要求事項への適合及び適用される規制要求事項への適合を実証するために作成された文書を含む又は参照する医療機器ファイルを確立し維持しているか？",
+            "医療機器ファイルの完全性はどのように定期的に確認されているか？文書の欠落が発見された場合の検出及び是正機構は何か？",
+            "ISO 13485:2016 §4.2.3に従い、医療機器ファイルは各機器種別又はファミリを網羅し、規制適合性を実証するために必要なすべての文書を含む又は参照しているか？",
+            "医療機器ファイルの索引目録は最新状態に維持されているか？定期的な完全性レビュー（年次等）の記録はあるか？",
+            "製品の設計変更が発生した場合、医療機器ファイルの更新責任者及び更新期限はどのように規定されているか？関連する追跡機構はあるか？",
+            "医療機器ファイル内の技術文書は、規制当局による適合性評価の実施に十分か？外部監査機関から指摘された文書不備はあるか？",
+            "電子化医療機器ファイルのアクセス制御及びバージョン管理機構は何か？離任者のアクセス権限は速やかに取り消されているか？",
+        ],
+        "expected_evidence_en": [
+            "Medical Device File (Device Master Record / Technical File)",
+            "Product specification",
+            "Applicable regulatory requirements list",
+        ],
+        "expected_evidence_ja": [
+            "医療機器ファイル（Device Master Record／技術文書）",
+            "製品仕様書",
+            "適用法規制要求事項一覧",
+        ],
+    },
+    "4.2.4": {
+        # Was "4.2.3" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "文件管制",
-        "title_en": "Document Control",
+        "title_en": "Control of documents",
         "title_ja": "文書管理",
         "audit_impact": "major",
         "audit_question": (
@@ -369,7 +461,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "依 ISO 13485:2016 §4.2.4，作廢文件如何管制？是否有機制確保作廢文件不被誤用？",
             "外來文件（如法規、客戶規範）如何識別、受控並分發？請舉一個外來文件管制的實例。",
             "文件核准流程需要幾個層級的簽核？跨部門文件的核准責任如何界定？",
-            "依 ISO 13485:2016 §4.2.3(g)，當文件發行至現場使用時，如何確保使用者取得的是最新版本？",
+            "依 ISO 13485:2016 §4.2.4(d)，當文件發行至現場使用時，如何確保使用者取得的是最新版本？",
             "電子文件管理系統（如有）是否經過驗證？其存取權限控制機制為何？",
         ],
         "expected_evidence": [
@@ -385,7 +477,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "Per ISO 13485:2016 §4.2.4, how are obsolete documents controlled? Is there a mechanism to ensure obsolete documents are not inadvertently used?",
             "How are external documents (e.g., regulations, customer specifications) identified, controlled, and distributed? Please provide an example of external document control.",
             "How many levels of approval are required in the document approval process? How is approval responsibility defined for cross-departmental documents?",
-            "Per ISO 13485:2016 §4.2.3(g), when documents are issued for on-site use, how is it ensured that users obtain the latest version?",
+            "Per ISO 13485:2016 §4.2.4(d), when documents are issued for on-site use, how is it ensured that users obtain the latest version?",
             "Is the electronic document management system (if any) validated? What is its access permission control mechanism?",
         ],
         "audit_questions_ja": [
@@ -394,7 +486,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "ISO 13485:2016 §4.2.4に従い、廃止文書はどのように管理されているか？廃止文書が誤用されないことを確実にする仕組みはあるか？",
             "外部文書（法規制、顧客仕様等）はどのように識別、管理、配布されているか？外部文書管理の実例を提示すること。",
             "文書承認プロセスには何段階の決裁が必要か？部門横断文書の承認責任はどのように規定されているか？",
-            "ISO 13485:2016 §4.2.3(g)に従い、文書が現場使用のために発行される際、利用者が最新版を入手することをどのように確実にしているか？",
+            "ISO 13485:2016 §4.2.4(d)に従い、文書が現場使用のために発行される際、利用者が最新版を入手することをどのように確実にしているか？",
             "電子文書管理システム（存在する場合）はバリデーションされているか？そのアクセス権限管理メカニズムは何か？",
         ],
         "expected_evidence_en": [
@@ -408,9 +500,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "文書一覧（マスターリスト）",
         ],
     },
-    "4.2.4": {
+    "4.2.5": {
+        # Was "4.2.4" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "紀錄管制",
-        "title_en": "Record Control",
+        "title_en": "Control of records",
         "title_ja": "記録の管理",
         "audit_impact": "major",
         "audit_question": (
@@ -460,63 +553,6 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         "expected_evidence_ja": [
             "記録管理手順書",
             "記録保管期間一覧",
-        ],
-    },
-    "4.2.5": {
-        "title": "醫療器材檔案",
-        "title_en": "Medical Device File",
-        "title_ja": "医療機器ファイル",
-        "audit_impact": "critical",
-        "audit_question": (
-            "組織是否為每一醫療器材類型或醫療器材族建立並維持醫療器材檔案，"
-            "包含或引用產生的文件以展示符合本標準要求及適用法規要求？"
-        ),
-        "audit_questions": [
-            (
-                "組織是否為每一醫療器材類型或醫療器材族建立並維持醫療器材檔案，"
-                "包含或引用產生的文件以展示符合本標準要求及適用法規要求？"
-            ),
-            "醫療器材檔案的完整性如何定期確認？若發現文件缺失，其偵測與補救機制為何？",
-            "依 ISO 13485:2016 §4.2.5，醫療器材檔案是否涵蓋每一器材類型或族，且包含或引用所有必要文件以展示法規符合性？",
-            "醫療器材檔案的索引目錄是否維持最新狀態？是否有定期完整性審查（如年度）的紀錄？",
-            "當產品發生設計變更時，醫療器材檔案的更新責任人與更新時限如何界定？是否有相關追蹤機制？",
-            "醫療器材檔案中的技術文件是否足以使主管機關進行符合性評估？曾被外部查廠機構指出的文件缺失為何？",
-            "電子化醫療器材檔案的存取控制與版本管理機制為何？離職人員的存取權限如何及時撤銷？",
-        ],
-        "expected_evidence": [
-            "醫療器材檔案 (Device Master Record / Technical File)",
-            "產品規格書",
-            "適用法規要求清單",
-        ],
-        "audit_question_en": "Has the organization established and maintained a medical device file for each type or family of medical device, containing or referencing documents generated to demonstrate conformity to the requirements of this standard and compliance with applicable regulatory requirements?",
-        "audit_question_ja": "組織は、医療機器の種類又はファミリごとに、本規格の要求事項への適合及び適用される規制要求事項への適合を実証するために作成された文書を含む又は参照する医療機器ファイルを確立し維持しているか？",
-        "audit_questions_en": [
-            "Has the organization established and maintained a medical device file for each type or family of medical device, containing or referencing documents generated to demonstrate conformity to the requirements of this standard and compliance with applicable regulatory requirements?",
-            "How is the completeness of the medical device file periodically confirmed? What are the detection and remediation mechanisms if document gaps are found?",
-            "Per ISO 13485:2016 §4.2.5, does the medical device file cover each device type or family, and include or reference all necessary documents to demonstrate regulatory compliance?",
-            "Is the index table of the medical device file kept up to date? Are there records of periodic completeness reviews (e.g., annual)?",
-            "When a product design change occurs, how are the person responsible for updating the medical device file and the update deadline defined? Is there a related tracking mechanism?",
-            "Are the technical documents in the medical device file sufficient for regulatory authorities to conduct conformity assessment? What document gaps have been identified by external audit agencies?",
-            "What is the access control and version management mechanism for electronic medical device files? How is access permission of departed personnel revoked promptly?",
-        ],
-        "audit_questions_ja": [
-            "組織は、医療機器の種類又はファミリごとに、本規格の要求事項への適合及び適用される規制要求事項への適合を実証するために作成された文書を含む又は参照する医療機器ファイルを確立し維持しているか？",
-            "医療機器ファイルの完全性はどのように定期的に確認されているか？文書の欠落が発見された場合の検出及び是正機構は何か？",
-            "ISO 13485:2016 §4.2.5に従い、医療機器ファイルは各機器種別又はファミリを網羅し、規制適合性を実証するために必要なすべての文書を含む又は参照しているか？",
-            "医療機器ファイルの索引目録は最新状態に維持されているか？定期的な完全性レビュー（年次等）の記録はあるか？",
-            "製品の設計変更が発生した場合、医療機器ファイルの更新責任者及び更新期限はどのように規定されているか？関連する追跡機構はあるか？",
-            "医療機器ファイル内の技術文書は、規制当局による適合性評価の実施に十分か？外部監査機関から指摘された文書不備はあるか？",
-            "電子化医療機器ファイルのアクセス制御及びバージョン管理機構は何か？離任者のアクセス権限は速やかに取り消されているか？",
-        ],
-        "expected_evidence_en": [
-            "Medical Device File (Device Master Record / Technical File)",
-            "Product specification",
-            "Applicable regulatory requirements list",
-        ],
-        "expected_evidence_ja": [
-            "医療機器ファイル（Device Master Record／技術文書）",
-            "製品仕様書",
-            "適用法規制要求事項一覧",
         ],
     },
     # --------------------------------------------------------
@@ -1668,8 +1704,55 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
     },
     "7.3.1": {
+        # New in the 2026-12 renumbering: ISO 13485:2016 inserted 7.3.1 General (no legacy entry).
+        "title": "設計與開發 — 一般",
+        "title_en": "Design and development — General",
+        "title_ja": "設計・開発 — 一般",
+        "audit_impact": "critical",
+        "audit_question": "組織是否將設計與開發的程序文件化（如設計管制程序書），以管制醫療器材的設計與開發活動？",
+        "audit_questions": [
+            "組織是否將設計與開發的程序文件化（如設計管制程序書），以管制醫療器材的設計與開發活動？",
+            "設計與開發程序的適用範圍如何界定？哪些產品或專案（含設計變更、軟體、委外設計）必須依此程序執行？",
+            "依 ISO 13485:2016 §7.3.1，組織是否已將設計與開發的程序文件化？請提供現行版本的設計管制程序書及其核准紀錄。",
+            "設計與開發程序是否涵蓋規劃、輸入、輸出、審查、驗證、確認、轉移、變更管制及設計與開發檔案等各階段的要求與介面？",
+            "若組織主張設計與開發不適用而予以排除，是否已在品質手冊中說明排除理由，且該排除為適用法規所允許？",
+            "設計與開發程序如何與風險管理（ISO 14971）及可用性工程等支援過程連結？程序中是否明確引用相關程序書或表單？",
+            "設計與開發程序最近一次修訂是何時？修訂是否反映法規變更或內部稽核發現，且相關人員已接受程序訓練？",
+        ],
+        "expected_evidence": [
+            "設計與開發管制程序書",
+        ],
+        "audit_question_en": "Has the organization documented procedures for design and development (e.g., a design control procedure) to control the design and development of medical devices?",
+        "audit_question_ja": "組織は、医療機器の設計・開発を管理するため、設計・開発の手順（設計管理手順書等）を文書化しているか？",
+        "audit_questions_en": [
+            "Has the organization documented procedures for design and development (e.g., a design control procedure) to control the design and development of medical devices?",
+            "How is the scope of the design and development procedure defined? Which products or projects (including design changes, software and outsourced design) must follow it?",
+            "Per ISO 13485:2016 §7.3.1, has the organization documented procedures for design and development? Please provide the current design control procedure and its approval record.",
+            "Does the design and development procedure address the requirements and interfaces of planning, inputs, outputs, review, verification, validation, transfer, change control and the design and development file?",
+            "If the organization claims that design and development is not applicable and excludes it, is the justification recorded in the quality manual and is the exclusion permitted by applicable regulatory requirements?",
+            "How does the design and development procedure link to supporting processes such as risk management (ISO 14971) and usability engineering? Does it reference the related procedures or forms?",
+            "When was the design and development procedure last revised? Did the revision reflect regulatory changes or internal audit findings, and have the personnel concerned been trained on it?",
+        ],
+        "audit_questions_ja": [
+            "組織は、医療機器の設計・開発を管理するため、設計・開発の手順（設計管理手順書等）を文書化しているか？",
+            "設計・開発手順の適用範囲はどのように定義されているか？どの製品又はプロジェクト（設計変更、ソフトウェア、外部委託設計を含む）がこの手順に従う必要があるか？",
+            "ISO 13485:2016 §7.3.1に従い、組織は設計・開発の手順を文書化しているか？現行版の設計管理手順書及びその承認記録を提示すること。",
+            "設計・開発手順は、計画、インプット、アウトプット、レビュー、検証、妥当性確認、移管、変更管理及び設計・開発ファイルの各段階の要求事項及びインタフェースを網羅しているか？",
+            "組織が設計・開発を適用除外とする場合、除外の正当性は品質マニュアルに記載され、その除外は適用される規制要求事項で許容されているか？",
+            "設計・開発手順はリスクマネジメント（ISO 14971）やユーザビリティエンジニアリング等の支援プロセスとどのように連結されているか？関連する手順書又は様式を明示しているか？",
+            "設計・開発手順の最終改訂はいつか？改訂は規制変更又は内部監査所見を反映しているか？関係要員は手順の教育訓練を受けているか？",
+        ],
+        "expected_evidence_en": [
+            "Design and development control procedure",
+        ],
+        "expected_evidence_ja": [
+            "設計・開発管理手順書",
+        ],
+    },
+    "7.3.2": {
+        # Was "7.3.1" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發規劃",
-        "title_en": "Design and Development Planning",
+        "title_en": "Design and development planning",
         "title_ja": "設計・開発の計画",
         "audit_impact": "critical",
         "audit_question": (
@@ -1685,15 +1768,15 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             ),
             "設計開發規劃在執行過程中是否定期更新？計畫變更的審批流程為何？",
             "設計開發計劃中，各階段的驗收標準（Entry/Exit Criteria）是否明確定義？請提供最近一個產品的設計計劃。",
-            "依 ISO 13485:2016 §7.3.1，設計與開發的職責分工是否文件化？設計輸入與輸出的追溯矩陣是否維持最新狀態？",
+            "依 ISO 13485:2016 §7.3.2，設計與開發的職責分工是否文件化？設計輸入與輸出的追溯矩陣是否維持最新狀態？",
             "設計階段審查（Design Review）的參與者是否包含與審查階段無直接責任的人員？最近一次 Design Review 的參與紀錄為何？",
             "當設計開發時程或人員變更時，設計開發計劃如何更新？是否有版本控制？",
-            "依 ISO 13485:2016 §7.3.1(c)，設計與開發各階段的責任與權限如何界定？是否以 RACI 或類似矩陣文件化？",
+            "依 ISO 13485:2016 §7.3.2(d)，設計與開發各階段的責任與權限如何界定？是否以 RACI 或類似矩陣文件化？",
         ],
         "expected_evidence": [
             "設計開發計畫書",
-            "設計開發階段定義",
-            "設計開發團隊權責",
+            "設計開發計畫修訂紀錄",
+            "設計開發權責矩陣",
         ],
         "audit_question_en": "Does the organization plan and control the design and development of product, and as design and development progresses, maintain design and development plans, and update them, as appropriate?",
         "audit_question_ja": "組織は製品の設計・開発を計画し管理し、設計・開発の進捗に応じて、設計・開発計画を維持し、適切に更新しているか？",
@@ -1726,9 +1809,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "設計責任マトリクス",
         ],
     },
-    "7.3.2": {
+    "7.3.3": {
+        # Was "7.3.2" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發輸入",
-        "title_en": "Design and Development Inputs",
+        "title_en": "Design and development inputs",
         "title_ja": "設計・開発へのインプット",
         "audit_impact": "critical",
         "audit_question": (
@@ -1744,15 +1828,15 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             ),
             "設計輸入的完整性如何驗證？若設計輸入在開發過程中發現缺失或矛盾，變更管理程序為何？",
             "設計輸入是否包含使用者需求（User Needs）並轉化為可驗證的設計要求？轉化過程的追溯性如何確保？",
-            "依 ISO 13485:2016 §7.3.2，設計輸入是否包含來自先前類似設計的資訊？風險管理資訊是否作為設計輸入的一部分？",
+            "依 ISO 13485:2016 §7.3.3，設計輸入是否包含來自先前類似設計的資訊？風險管理資訊是否作為設計輸入的一部分？",
             "當法規要求變更時（如 EU MDR 更新），設計輸入如何相應更新？是否有變更通知機制？",
             "設計輸入的核准流程為何？核准前是否進行充分性審查（包含完整性、模糊性的檢查）？",
             "如何確保所有適用的法規要求都已被識別並納入設計輸入？是否有法規查核清單？",
         ],
         "expected_evidence": [
             "設計輸入文件/規格書",
-            "風險管理計畫",
-            "法規要求清單",
+            "法規要求/標準分析",
+            "風險管理計畫/輸出",
         ],
         "audit_question_en": "Does the organization determine inputs relating to product requirements and maintain records? Do these inputs include functional, performance, usability and safety requirements; applicable regulatory requirements and standards; applicable output(s) of risk management; other information essential for design and development; and requirements for new designs or improvements?",
         "audit_question_ja": "組織は製品要求事項に関連するインプットを決定し記録を維持しているか？これらのインプットには、機能、性能、使いやすさ及び安全性の要求事項、適用される規制要求事項及び規格、リスクマネジメントの適用可能なアウトプット、設計・開発に不可欠なその他の情報、並びに新規設計又は改善の要求事項が含まれているか？",
@@ -1785,9 +1869,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "リスクマネジメント計画／アウトプット",
         ],
     },
-    "7.3.3": {
+    "7.3.4": {
+        # Was "7.3.3" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發輸出",
-        "title_en": "Design and Development Outputs",
+        "title_en": "Design and development outputs",
         "title_ja": "設計・開発からのアウトプット",
         "audit_impact": "critical",
         "audit_question": (
@@ -1804,7 +1889,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "所必需的產品特性？"
             ),
             "設計輸出與設計輸入的可追溯性如何建立與維持？設計輸出的發行管制程序為何？",
-            "依 ISO 13485:2016 §7.3.3，設計輸出是否在發行前經核准，並提供採購、生產及服務的充分資訊？",
+            "依 ISO 13485:2016 §7.3.4，設計輸出是否在發行前經核准，並提供採購、生產及服務的充分資訊？",
             "設計輸出文件（如圖面、規格書）的編號與版本管控規則為何？如何防止使用過期版本？",
             "設計輸出是否明確包含產品驗收準則以及對安全和正常使用必需的產品特性？如何驗證其完整性？",
             "設計輸出與製造文件（如作業指導書、BOM）的一致性如何確保？兩者不一致時的解決程序為何？",
@@ -1813,7 +1898,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         "expected_evidence": [
             "設計輸出文件",
             "設計輸出審查/核准紀錄",
-            "產品規格書",
+            "產品規格書/驗收準則",
         ],
         "audit_question_en": "Are the outputs of design and development documented and provided in a form suitable for verification against the design and development inputs? Do design and development outputs meet the input requirements; provide appropriate information for purchasing, production and service provision; contain or reference product acceptance criteria; and specify the characteristics of the product that are essential for its safe and proper use?",
         "audit_question_ja": "設計・開発のアウトプットは、設計・開発インプットに対する検証に適した形式で文書化され提供されているか？設計・開発アウトプットは、インプット要求事項を満たし、購買、生産及びサービス提供のための適切な情報を提供し、製品の合否判定基準を含む又は参照し、並びにその安全で適切な使用に不可欠な製品の特性を規定しているか？",
@@ -1837,18 +1922,19 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
         "expected_evidence_en": [
             "Design output document",
-            "Product specification",
-            "Acceptance criteria",
+            "Design output review/approval records",
+            "Product specification / acceptance criteria",
         ],
         "expected_evidence_ja": [
             "設計アウトプット文書",
-            "製品仕様書",
-            "合否判定基準",
+            "設計アウトプットのレビュー／承認記録",
+            "製品仕様書／合否判定基準",
         ],
     },
-    "7.3.4": {
+    "7.3.5": {
+        # Was "7.3.4" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發審查",
-        "title_en": "Design and Development Review",
+        "title_en": "Design and development review",
         "title_ja": "設計・開発のレビュー",
         "audit_impact": "critical",
         "audit_question": (
@@ -1863,16 +1949,16 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "審查紀錄是否予以維持？"
             ),
             "設計審查的準入與完成準則為何？外部專家如何被納入設計審查過程？",
-            "依 ISO 13485:2016 §7.3.4，設計與開發審查是否在適當階段依規劃安排進行，且包含與審查階段無直接責任的人員？",
+            "依 ISO 13485:2016 §7.3.5，設計與開發審查是否在適當階段依規劃安排進行，且包含與審查階段無直接責任的人員？",
             "設計審查發現的問題如何被追蹤至關閉？是否有開放項目清單（Open Action Items）的管理機制？",
             "每次設計審查的議程、出席名單與決議是否有完整紀錄？紀錄的核准流程為何？",
             "是否有設計審查檢查表（Checklist）以確保覆蓋所有關鍵審查點？清單的版本與適用範圍如何管理？",
             "設計審查的獨立審查人員（非直接開發團隊成員）資格要求為何？如何確保審查的客觀性？",
         ],
         "expected_evidence": [
-            "設計審查會議紀錄",
-            "設計審查檢查表",
-            "設計審查行動項目追蹤",
+            "設計審查紀錄",
+            "審查參與者名單",
+            "行動項目追蹤紀錄",
         ],
         "audit_question_en": "Are design and development reviews conducted at suitable stages in accordance with planned arrangements to evaluate the ability of the results to meet requirements and to identify any problems and propose necessary actions? Do participants in such reviews include representatives of functions concerned with the design and development stage being reviewed, as well as other specialist personnel? Are records maintained?",
         "audit_question_ja": "設計・開発レビューは、結果が要求事項を満たす能力を評価し、いかなる問題も特定し必要な処置を提案するため、計画された取決めに従って適切な段階で実施されているか？そのようなレビューの参加者には、レビューされている設計・開発段階に関わる機能の代表者及びその他の専門要員が含まれているか？記録は維持されているか？",
@@ -1905,9 +1991,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "処置事項追跡記録",
         ],
     },
-    "7.3.5": {
+    "7.3.6": {
+        # Was "7.3.5" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發驗證",
-        "title_en": "Design and Development Verification",
+        "title_en": "Design and development verification",
         "title_ja": "設計・開発の検証",
         "audit_impact": "critical",
         "audit_question": (
@@ -1920,7 +2007,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "驗證結果及必要措施的紀錄是否予以維持？"
             ),
             "設計驗證失敗時的處置流程為何？驗證方法的選擇依據是什麼？驗證結果是否充分覆蓋所有設計輸入要求？",
-            "依 ISO 13485:2016 §7.3.5，設計驗證是否依規劃安排執行，確保設計輸出滿足設計輸入要求，且維持驗證結果及必要措施的紀錄？",
+            "依 ISO 13485:2016 §7.3.6，設計驗證是否依規劃安排執行，確保設計輸出滿足設計輸入要求，且維持驗證結果及必要措施的紀錄？",
             "設計驗證計畫中，每項設計輸入要求是否有對應的驗證方法和驗收準則？追溯矩陣是否維持最新狀態？",
             "驗證測試所使用的設備是否經過校正，且測試環境是否符合規範要求？相關記錄如何保存？",
             "設計驗證報告是否在設計凍結前完成核准？未完成驗證時，是否有風險評估支持的例外處理流程？",
@@ -1928,8 +2015,8 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
         "expected_evidence": [
             "設計驗證計畫",
-            "設計驗證報告/紀錄",
-            "測試數據",
+            "驗證測試報告",
+            "統計技術/樣本數依據說明",
         ],
         "audit_question_en": "Is design and development verification performed in accordance with planned and documented arrangements to ensure that the design and development outputs have met the design and development input requirements? Does the organization document verification plans that include methods, acceptance criteria, and appropriate statistical techniques with rationale for sample size, when appropriate? Are records maintained?",
         "audit_question_ja": "設計・開発検証は、設計・開発アウトプットが設計・開発インプット要求事項を満たしていることを確実にするため、計画され文書化された取決めに従って実施されているか？組織は、方法、合否判定基準、並びに適切な場合にはサンプルサイズの根拠とともに統計的手法を含む検証計画を文書化しているか？記録は維持されているか？",
@@ -1962,9 +2049,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "統計的根拠説明書",
         ],
     },
-    "7.3.6": {
+    "7.3.7": {
+        # Was "7.3.6" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發確認",
-        "title_en": "Design and Development Validation",
+        "title_en": "Design and development validation",
         "title_ja": "設計・開発のバリデーション",
         "audit_impact": "critical",
         "audit_question": (
@@ -1979,7 +2067,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "確認是否包含臨床評估或效能評估（如適用法規要求）？"
             ),
             "設計確認的樣本選取策略為何？若確認結果不符合要求，如何決定是否需要重新設計？",
-            "依 ISO 13485:2016 §7.3.6，設計確認是否在首批量產或代表性樣品上執行，且在產品交付前完成（如可行）？",
+            "依 ISO 13485:2016 §7.3.7，設計確認是否在首批量產或代表性樣品上執行，且在產品交付前完成（如可行）？",
             "臨床評估或效能評估（如適用）是否作為設計確認的一部分？評估計畫與報告是否符合法規要求？",
             "使用者需求測試（Usability/Human Factors Testing）是否包含在設計確認範圍內？測試方法與標準為何？",
             "設計確認的樣品是否代表量產條件？若使用工程樣品，差異性評估文件是否存在？",
@@ -1988,7 +2076,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         "expected_evidence": [
             "設計確認計畫",
             "設計確認報告",
-            "臨床評估報告（如適用）",
+            "臨床評估/性能評估報告（如適用）",
         ],
         "audit_question_en": "Is design and development validation performed in accordance with planned and documented arrangements to ensure that the resulting product is capable of meeting the requirements for the specified application or intended use? Does validation consider clinical evaluation or performance evaluation of the medical device, and include performance of validation activities on representative product? Are records maintained?",
         "audit_question_ja": "設計・開発の妥当性確認は、結果として得られる製品が規定された用途又は意図された使用に対する要求事項を満たす能力を有することを確実にするため、計画され文書化された取決めに従って実施されているか？妥当性確認は医療機器の臨床評価又は性能評価を考慮し、代表的な製品に対する妥当性確認活動の実施を含んでいるか？記録は維持されているか？",
@@ -2012,18 +2100,19 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
         "expected_evidence_en": [
             "Design validation plan",
-            "Clinical evaluation / performance evaluation report",
-            "Usability validation report",
+            "Design validation report",
+            "Clinical evaluation / performance evaluation report (if applicable)",
         ],
         "expected_evidence_ja": [
             "設計妥当性確認計画書",
-            "臨床評価／性能評価報告書",
-            "ユーザビリティ妥当性確認報告書",
+            "設計妥当性確認報告書",
+            "臨床評価／性能評価報告書（該当する場合）",
         ],
     },
-    "7.3.7": {
+    "7.3.8": {
+        # Was "7.3.7" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發轉移",
-        "title_en": "Design and Development Transfer",
+        "title_en": "Design and development transfer",
         "title_ja": "設計・開発の移管",
         "audit_impact": "critical",
         "audit_question": (
@@ -2036,7 +2125,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "轉移過程是否確保設計開發輸出在成為最終生產規格之前被驗證為適合製造？"
             ),
             "設計轉移的完成準則如何定義？生產線首批量產後是否有正式的轉移完成確認？",
-            "依 ISO 13485:2016 §7.3.7，設計開發輸出在成為最終生產規格前，是否驗證為適合製造且能重現地生產出符合要求的產品？",
+            "依 ISO 13485:2016 §7.3.8，設計開發輸出在成為最終生產規格前，是否驗證為適合製造且能重現地生產出符合要求的產品？",
             "設計轉移計畫中，設計端與製造端的職責如何界定？轉移過程中的問題如何記錄與解決？",
             "首批量產（First Article Inspection）的驗收準則是否與設計輸出一致？不一致的偏差如何處理？",
             "作業指導書（WI）和製造流程文件（Process Flow）是否在設計轉移過程中由工程師正式移交並驗證？",
@@ -2068,16 +2157,17 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
         "expected_evidence_en": [
             "Design transfer procedure",
-            "Manufacturing capability assessment records",
+            "Design transfer verification records",
         ],
         "expected_evidence_ja": [
             "設計移管手順書",
-            "製造能力評価記録",
+            "設計移管検証記録",
         ],
     },
-    "7.3.8": {
+    "7.3.9": {
+        # Was "7.3.8" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "設計與開發變更管制",
-        "title_en": "Design and Development Changes Control",
+        "title_en": "Control of design and development changes",
         "title_ja": "設計・開発の変更管理",
         "audit_impact": "critical",
         "audit_question": (
@@ -2092,7 +2182,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "風險管理輸出及產品實現過程的影響？"
             ),
             "設計變更如何評估其對已上市產品的影響？是否有機制確保現場已安裝設備的設計變更資訊能及時傳達？",
-            "依 ISO 13485:2016 §7.3.8，設計與開發變更在實施前是否識別、審查、驗證、確認（適當時）及核准，且評估對組成零件、已交付產品、風險管理及產品實現過程的影響？",
+            "依 ISO 13485:2016 §7.3.9，設計與開發變更在實施前是否識別、審查、驗證、確認（適當時）及核准，且評估對組成零件、已交付產品、風險管理及產品實現過程的影響？",
             "設計變更的分類（如重大/次要）標準為何？不同分類的審查流程和核准層級有何差異？",
             "設計變更是否觸發法規通報義務的評估（如補充申請或通知主管機關）？評估的決策流程為何？",
             "設計變更後的再驗證或再確認範疇如何決定？是否有評估矩陣（如影響評估表）輔助決策？",
@@ -2134,10 +2224,11 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "変更影響評価記録",
         ],
     },
-    "7.3.9": {
+    "7.3.10": {
+        # Was "7.3.9" (Design History File) before the 2026-12 renumbering; legacy "7.3.10" (Design and Development Documentation / DMR) was folded in here — its device-specification evidence is covered by 4.2.3 Medical device file.
         "title": "設計與開發檔案",
-        "title_en": "Design History File",
-        "title_ja": "設計履歴ファイル",
+        "title_en": "Design and development files",
+        "title_ja": "設計・開発ファイル",
         "audit_impact": "major",
         "audit_question": (
             "組織是否為每一醫療器材類型或族維持設計與開發檔案？"
@@ -2151,15 +2242,15 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "以及設計開發變更的紀錄？"
             ),
             "設計歷史檔案如何管理版本控制？外部設計夥伴的文件如何納入 DHF 管理？",
-            "依 ISO 13485:2016 §7.3.9，組織是否為每一醫療器材類型或族維持設計開發檔案，包含或引用展示符合要求的紀錄及設計開發變更的紀錄？",
+            "依 ISO 13485:2016 §7.3.10，組織是否為每一醫療器材類型或族維持設計開發檔案，包含或引用展示符合要求的紀錄及設計開發變更的紀錄？",
             "設計開發歷史檔案（DHF）的目錄索引是否完整且定期更新？如何確保所有相關文件均被正確引用？",
             "DHF 的存取控制與保護措施為何？如何防止未授權修改或刪除？",
             "DHF 的存放方式（電子或紙本）及備份策略為何？如何確保長期可讀性（如 20 年後仍可取得）？",
             "當產品停產或組織轉讓時，DHF 的移交或封存程序為何？是否有相關書面協議？",
         ],
         "expected_evidence": [
-            "設計開發歷史檔案 (DHF)",
-            "設計開發索引或目錄",
+            "設計與開發檔案（DHF）",
+            "設計與開發檔案索引/目錄",
         ],
         "audit_question_en": "Does the organization maintain a design and development file for each medical device type or medical device family? Does the file include or reference records generated to demonstrate conformity to the requirements for design and development and records for design and development changes?",
         "audit_question_ja": "組織は医療機器の種類又は医療機器ファミリごとに設計・開発ファイルを維持しているか？ファイルは、設計・開発の要求事項への適合を実証するために作成された記録及び設計・開発変更の記録を含む又は参照しているか？",
@@ -2182,62 +2273,12 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "設計ファイルは規制適合の証拠をどのように提供しているか？規制当局への提出パッケージに容易に再編できるか？",
         ],
         "expected_evidence_en": [
+            "Design and development file (DHF)",
             "Design and development file index",
-            "Design file completeness check records",
         ],
         "expected_evidence_ja": [
-            "設計開発ファイル索引",
-            "設計ファイル完全性確認記録",
-        ],
-    },
-    "7.3.10": {
-        "title": "設計與開發文件",
-        "title_en": "Design and Development Documentation",
-        "title_ja": "設計・開発の文書",
-        "audit_impact": "major",
-        "audit_question": ("組織是否維持每一醫療器材的設計規格文件？"),
-        "audit_questions": [
-            (
-                "組織是否維持每一醫療器材的設計規格文件？"
-            ),
-            "設計規格文件的更新如何觸發相關生產文件的同步更新？設備主檔案的完整性審查頻率為何？",
-            "依 ISO 13485:2016 §7.3.9，每一醫療器材是否維持完整的設計規格文件（Device Master Record），且包含所有必要的生產和品質保證資訊？",
-            "設計規格文件（如 BOM、圖面）的核准流程是否有效防止非授權變更？文件發行前需要哪些部門會簽？",
-            "設計規格文件的版本控制如何確保生產現場使用的永遠是最新版本？作廢版本的回收程序為何？",
-            "設計規格文件與製造程序文件（如 SOP、作業指導書）之間的連結是否清晰？如何追蹤其一致性？",
-            "設計規格文件的審查週期如何設定？定期審查的目的與觸發條件（如客訴、不合格趨勢）為何？",
-        ],
-        "expected_evidence": [
-            "設計規格文件",
-            "設備主檔案 (DMR)",
-        ],
-        "audit_question_en": "Does the organization maintain design specification documents (Device Master Record / DMR) for each medical device, containing all design outputs, manufacturing specifications, BOMs, drawings, and quality assurance requirements necessary for production?",
-        "audit_question_ja": "組織は医療機器ごとに設計仕様文書（Device Master Record／DMR）を維持し、生産に必要なすべての設計アウトプット、製造仕様、BOM、図面、品質保証要求事項を含めているか？",
-        "audit_questions_en": [
-            "Does the organization maintain design specification documents (Device Master Record / DMR) for each medical device, containing all design outputs, manufacturing specifications, BOMs, drawings, and quality assurance requirements necessary for production?",
-            "How are updates of the design specification documents (DMR) triggered to synchronize related production documents? What is the frequency of DMR completeness review?",
-            "Per ISO 13485:2016 §7.3.10, does each medical device maintain a complete Device Master Record containing all necessary production and quality assurance information?",
-            "Does the approval process of design specification documents (BOM, drawings) effectively prevent unauthorized changes? Which departments need to countersign before document release?",
-            "How does version control of design specifications ensure that production lines always use the latest version? What is the recovery procedure for obsolete versions?",
-            "Is the link between design specification documents and manufacturing process documents (SOP, work instructions) clear? How is their consistency tracked?",
-            "How is the review cycle of design specification documents set? What is the purpose and trigger conditions (customer complaints, non-conformity trends, etc.) for periodic review?",
-        ],
-        "audit_questions_ja": [
-            "組織は医療機器ごとに設計仕様文書（Device Master Record／DMR）を維持し、生産に必要なすべての設計アウトプット、製造仕様、BOM、図面、品質保証要求事項を含めているか？",
-            "設計仕様文書（DMR）の更新は関連生産文書の同期更新をどのようにトリガーしているか？DMRの完全性レビュー頻度は？",
-            "ISO 13485:2016 §7.3.10に従い、各医療機器は生産及び品質保証に必要なすべての情報を含む完全なDevice Master Recordを維持しているか？",
-            "設計仕様文書（BOM、図面等）の承認プロセスは非認可変更を有効に防止しているか？文書発行前に会議決裁が必要な部門はどれか？",
-            "設計仕様書の版管理は、生産現場が常に最新版を使用することをどのように確実にしているか？廃止版の回収手順は？",
-            "設計仕様文書と製造プロセス文書（SOP、作業指示書）との連結は明確か？一貫性はどのように追跡されているか？",
-            "設計仕様文書のレビュー周期はどのように設定されているか？定期レビューの目的及びトリガー条件（顧客苦情、不適合傾向等）は？",
-        ],
-        "expected_evidence_en": [
-            "Design specification document",
-            "Device Master Record (DMR)",
-        ],
-        "expected_evidence_ja": [
-            "設計仕様文書",
-            "Device Master Record（DMR）",
+            "設計・開発ファイル（DHF）",
+            "設計・開発ファイル索引",
         ],
     },
     "7.4.1": {
@@ -2810,60 +2851,59 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
     },
     "7.5.8": {
+        # 2026-12 renumbering: legacy 7.5.8 (primary) + the UDI requirement of legacy 7.5.9.2 (UDI belongs to 7.5.8 in ISO 13485:2016).
         "title": "識別",
         "title_en": "Identification",
         "title_ja": "識別",
         "audit_impact": "major",
-        "audit_question": (
-            "組織是否建立識別產品的文件化程序，並在整個產品實現過程中以適當方法識別產品？"
-            "是否在退回的醫療器材與產品實現過程中識別產品狀態？"
-        ),
+        "audit_question": "組織是否建立產品識別的文件化程序，並在整個產品實現過程中以適當方法識別產品？是否依監視與量測要求識別產品狀態，確保只有通過所要求檢驗與測試（或經授權讓步放行）的產品才被出貨、使用或安裝？若適用法規要求，是否建立文件化的唯一裝置識別（UDI）指派系統？退回的醫療器材是否被識別並與合格品區分？",
         "audit_questions": [
-            (
-                "組織是否建立識別產品的文件化程序，並在整個產品實現過程中以適當方法識別產品？"
-                "是否在退回的醫療器材與產品實現過程中識別產品狀態？"
-            ),
-            "如何防止產品在生產過程中的標示混淆或錯誤標示？退回品的識別程序是否與新品明確區分？",
-            "依 ISO 13485:2016 §7.5.8，組織是否在整個產品實現過程中以適當方法識別產品狀態（如待驗、合格、不合格）？",
-            "電子批次記錄或條碼系統在識別管理中的角色為何？系統錯誤或故障時的備用識別程序為何？",
-            "部分組裝品或在製品（WIP）的識別方式為何？如何確保識別標示不會在搬運過程中脫落或損毀？",
-            "產品識別資訊（如料號、批號、版本）是否貫穿整個供應鏈？如何確保供應商提供的物料也有適當識別？",
-            "混料或錯誤識別事件的調查與矯正措施程序為何？如何評估事件對已出貨產品的潛在影響？",
+            "組織是否建立產品識別的文件化程序，並在整個產品實現過程中以適當方法識別產品？是否依監視與量測要求識別產品狀態，確保只有通過所要求檢驗與測試（或經授權讓步放行）的產品才被出貨、使用或安裝？若適用法規要求，是否建立文件化的唯一裝置識別（UDI）指派系統？退回的醫療器材是否被識別並與合格品區分？",
+            "如何防止產品在生產、儲存、安裝與服務過程中的標示混淆或錯誤標示？退回品的識別程序是否與合格品明確區分？",
+            "依 ISO 13485:2016 §7.5.8，組織是否在整個產品實現過程中以適當方法識別產品狀態（如待驗、合格、不合格），確保只有通過所要求檢驗的產品才被放行？",
+            "電子批次紀錄或條碼系統在識別管理中的角色為何？系統錯誤或故障時的備用識別程序為何？",
+            "若適用法規要求（如 EU MDR 第 27 條、FDA UDI Rule），組織是否建立文件化的 UDI 指派系統？UDI-DI/UDI-PI 的組成與指派規則是否符合發碼機構（如 GS1、HIBCC、ICCBBA）的要求？",
+            "UDI 資料庫（如 GUDID、EUDAMED）的提交與更新程序及責任人是否明確？產品版本或包裝變更時，如何確保 UDI 指派與資料庫同步更新？",
+            "產品狀態變更（如由待驗改為放行）由誰授權？狀態變更與識別標示更換如何記錄？",
         ],
         "expected_evidence": [
             "產品識別程序書",
-            "標示管制紀錄",
+            "產品狀態識別紀錄",
+            "UDI 指派程序與紀錄（如適用）",
         ],
-        "audit_question_en": "Does the organization document procedures for identification of product and identify product status with respect to monitoring and measurement requirements throughout product realization? Product identification shall be maintained throughout product realization, storage, installation and servicing of the medical device to prevent mix-up of product.",
-        "audit_question_ja": "組織は、製品の識別の手順を文書化し、製品実現全体を通して監視及び測定の要求事項に関して製品の状態を識別しているか？製品識別は、製品の混同を防止するため、医療機器の製品実現、保管、据付及びサービスの全体を通して維持されるものとする。",
+        "audit_question_en": "Has the organization documented procedures for product identification and identified product by suitable means throughout product realization? Is product status identified with respect to monitoring and measurement requirements, so that only product that has passed the required inspections and tests (or is released under an authorized concession) is dispatched, used or installed? If required by applicable regulatory requirements, is a system to assign unique device identification (UDI) documented? Are medical devices returned to the organization identified and distinguished from conforming product?",
+        "audit_question_ja": "組織は製品識別の手順を文書化し、製品実現の全過程を通じて適切な手段で製品を識別しているか？監視及び測定の要求事項に関して製品の状態を識別し、要求された検査及び試験に合格した（又は正式な特別採用の下でリリースされた）製品だけが出荷、使用又は据付されることを確実にしているか？適用される規制要求事項で要求される場合、機器固有識別（UDI）を割り当てるシステムを文書化しているか？組織に返却された医療機器は識別され、適合製品と区別されているか？",
         "audit_questions_en": [
-            "Does the organization document procedures for identification of product and identify product status with respect to monitoring and measurement requirements throughout product realization? Product identification shall be maintained throughout product realization, storage, installation and servicing of the medical device to prevent mix-up of product.",
-            "Are product identification procedures (including batch/serial number) documented? Is product status (pending inspection, accepted, rejected, released) clearly identified?",
-            "Per ISO 13485:2016 §7.5.8, does the organization document procedures for product identification and maintain identification throughout product realization, storage, installation, and servicing?",
-            "What is the identification method (barcode, QR code, label) of each product? Is it consistent across stages?",
-            "How is the identification maintained during production, storage, installation, and servicing to prevent product mix-up?",
-            "How is rework of an identified product controlled? When identification is damaged or lost, how is reassignment procedure?",
-            "When product is marked for status change (e.g., approval to release), who is authorized to change the status, and how is it recorded?",
+            "Has the organization documented procedures for product identification and identified product by suitable means throughout product realization? Is product status identified with respect to monitoring and measurement requirements, so that only product that has passed the required inspections and tests (or is released under an authorized concession) is dispatched, used or installed? If required by applicable regulatory requirements, is a system to assign unique device identification (UDI) documented? Are medical devices returned to the organization identified and distinguished from conforming product?",
+            "How is mix-up or mislabelling of product prevented during production, storage, installation and servicing? Does the identification procedure for returned product clearly distinguish it from conforming product?",
+            "Per ISO 13485:2016 §7.5.8, does the organization identify product status (e.g., awaiting inspection, accepted, rejected) by suitable means throughout product realization, so that only product that has passed the required inspections is released?",
+            "What role do electronic batch records or barcode systems play in product identification? What is the back-up identification procedure when the system fails?",
+            "Where required by applicable regulations (e.g., EU MDR Article 27, FDA UDI Rule), has the organization documented a system to assign UDI? Do the UDI-DI/UDI-PI structure and assignment rules meet the requirements of the issuing entity (e.g., GS1, HIBCC, ICCBBA)?",
+            "Are the procedure and the responsible persons for submitting and updating UDI databases (e.g., GUDID, EUDAMED) defined? When a product version or packaging changes, how is it ensured that the UDI assignment and the database entries are updated accordingly?",
+            "Who is authorized to change product status (e.g., from awaiting inspection to released)? How are status changes and re-labelling recorded?",
         ],
         "audit_questions_ja": [
-            "組織は、製品の識別の手順を文書化し、製品実現全体を通して監視及び測定の要求事項に関して製品の状態を識別しているか？製品識別は、製品の混同を防止するため、医療機器の製品実現、保管、据付及びサービスの全体を通して維持されるものとする。",
-            "製品識別手順（ロット／シリアル番号を含む）は文書化されているか？製品状態（検査待ち、合格、不合格、出荷可）は明確に識別されているか？",
-            "ISO 13485:2016 §7.5.8に従い、組織は製品識別の手順を文書化し、製品実現、保管、据付、サービスの全体を通して識別を維持しているか？",
-            "各製品の識別方法（バーコード、QRコード、ラベル等）は何か？各段階で一貫しているか？",
-            "生産、保管、据付、サービス中に識別はどのように維持され、製品混同を防止しているか？",
-            "識別された製品の手直しはどのように管理されているか？識別が損傷又は紛失した場合、再割当の手順は？",
-            "製品状態変更（出荷承認等）のマーキング時、状態変更の権限を持つのは誰で、どのように記録されているか？",
+            "組織は製品識別の手順を文書化し、製品実現の全過程を通じて適切な手段で製品を識別しているか？監視及び測定の要求事項に関して製品の状態を識別し、要求された検査及び試験に合格した（又は正式な特別採用の下でリリースされた）製品だけが出荷、使用又は据付されることを確実にしているか？適用される規制要求事項で要求される場合、機器固有識別（UDI）を割り当てるシステムを文書化しているか？組織に返却された医療機器は識別され、適合製品と区別されているか？",
+            "生産、保管、据付及びサービスの過程で、製品の表示の混同又は誤表示はどのように防止されているか？返却品の識別手順は適合品と明確に区別しているか？",
+            "ISO 13485:2016 §7.5.8に従い、組織は製品実現の全過程を通じて適切な手段で製品の状態（検査待ち、合格、不合格等）を識別し、要求された検査に合格した製品だけがリリースされることを確実にしているか？",
+            "電子バッチ記録又はバーコードシステムは識別管理においてどのような役割を果たしているか？システムのエラー又は故障時の代替識別手順は何か？",
+            "適用される規制（EU MDR第27条、FDA UDI規則等）で要求される場合、組織はUDIを割り当てるシステムを文書化しているか？UDI-DI／UDI-PIの構成及び割当規則は発行機関（GS1、HIBCC、ICCBBA等）の要求事項を満たしているか？",
+            "UDIデータベース（GUDID、EUDAMED等）への登録及び更新の手順並びに責任者は明確か？製品の版又は包装が変更された場合、UDIの割当とデータベースが同期して更新されることをどのように確実にしているか？",
+            "製品状態の変更（検査待ちからリリースへ等）を許可する権限を持つのは誰か？状態変更及び識別表示の付け替えはどのように記録されているか？",
         ],
         "expected_evidence_en": [
             "Product identification procedure",
             "Product status identification records",
+            "UDI assignment procedure and records (if applicable)",
         ],
         "expected_evidence_ja": [
             "製品識別手順書",
             "製品状態識別記録",
+            "UDI割当手順及び記録（該当する場合）",
         ],
     },
-    "7.5.9": {
+    "7.5.9.1": {
+        # Was "7.5.9" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "追溯性 — 一般",
         "title_en": "Traceability — General",
         "title_ja": "トレーサビリティ — 一般",
@@ -2876,7 +2916,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "組織是否建立追溯性的文件化程序？程序是否界定追溯的範圍及所需紀錄？"
             ),
             "追溯性紀錄的完整性如何在整個供應鏈中確保？在產品召回情境下，追溯系統的實際執行速度是否符合法規要求？",
-            "依 ISO 13485:2016 §7.5.9，組織是否建立追溯性的文件化程序，界定追溯範圍及所需紀錄，並考量適用法規要求？",
+            "依 ISO 13485:2016 §7.5.9.1，組織是否建立追溯性的文件化程序，界定追溯範圍及所需紀錄，並考量適用法規要求？",
             "追溯性的範圍是否涵蓋所有原物料、零組件、生產過程、人員及設備到最終產品？最薄弱的追溯環節是哪裡？",
             "追溯性系統的定期演練（模擬召回）是否執行？最近一次演練的結果與發現為何？",
             "電子化追溯系統的資料備份策略為何？如何確保系統故障不會導致追溯能力喪失？",
@@ -2884,139 +2924,87 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
         "expected_evidence": [
             "追溯性程序書",
-            "追溯性紀錄範例",
+            "追溯性紀錄",
         ],
         "audit_question_en": "Does the organization document procedures for traceability? Such procedures shall define the extent of traceability in accordance with applicable regulatory requirements and the records to be maintained.",
         "audit_question_ja": "組織はトレーサビリティの手順を文書化しているか？そのような手順は、適用される規制要求事項及び維持されるべき記録に従って、トレーサビリティの範囲を定義するものとする。",
         "audit_questions_en": [
             "Does the organization document procedures for traceability? Such procedures shall define the extent of traceability in accordance with applicable regulatory requirements and the records to be maintained.",
             "Is the traceability procedure complete? Does it cover the full chain from raw materials, in-process, finished goods, distribution, and post-market?",
-            "Per ISO 13485:2016 §7.5.9, does the organization have a traceability procedure that defines the scope of traceability based on applicable regulatory requirements?",
+            "Per ISO 13485:2016 §7.5.9.1, does the organization have a traceability procedure that defines the scope of traceability based on applicable regulatory requirements?",
             "Does the traceability system allow full bidirectional (upstream and downstream) traceability? Can specific product batches quickly identify the source of raw materials and the distribution destination?",
             "How long are the traceability records retained? Do they comply with the regulatory requirements of the destination country (e.g., EU MDR requires 10-15 years)?",
             "Is the traceability system periodically tested? When does a traceability test (mock recall) last conducted and what were the results?",
-            "Is UDI (Unique Device Identification) implemented? Does UDI-DI/PI labeling meet the requirements of the destination country (US FDA, EU MDR)?",
+            "How is traceability information provided by suppliers (e.g., material lot numbers, certificates of conformity) recorded and linked to internal batch records?",
         ],
         "audit_questions_ja": [
             "組織はトレーサビリティの手順を文書化しているか？そのような手順は、適用される規制要求事項及び維持されるべき記録に従って、トレーサビリティの範囲を定義するものとする。",
             "トレーサビリティ手順は完全か？原材料、仕掛品、完成品、流通、市販後の全連鎖を網羅しているか？",
-            "ISO 13485:2016 §7.5.9に従い、組織は適用法規制要求事項に基づいてトレーサビリティの範囲を定義したトレーサビリティ手順を有しているか？",
+            "ISO 13485:2016 §7.5.9.1に従い、組織は適用法規制要求事項に基づいてトレーサビリティの範囲を定義したトレーサビリティ手順を有しているか？",
             "トレーサビリティシステムは完全な双方向（上流及び下流）のトレーサビリティを可能にしているか？特定製品バッチから原材料の入手先及び流通先を迅速に特定できるか？",
             "トレーサビリティ記録の保管期間はどれくらいか？仕向国の規制要求事項（EU MDRは10～15年等）に適合しているか？",
             "トレーサビリティシステムは定期的にテストされているか？最後のトレーサビリティテスト（模擬リコール）はいつ実施され、結果はどうであったか？",
-            "UDI（機器固有識別）は実施されているか？UDI-DI/PIの表示は仕向国（米国FDA、EU MDR等）の要求事項を満たしているか？",
+            "供給者から提供されるトレーサビリティ情報（材料ロット番号、適合証明書等）は、どのように記録され社内のバッチ記録と連結されているか？",
         ],
         "expected_evidence_en": [
             "Traceability procedure",
-            "Traceability test records",
+            "Traceability records",
         ],
         "expected_evidence_ja": [
             "トレーサビリティ手順書",
-            "トレーサビリティ試験記録",
-        ],
-    },
-    "7.5.9.1": {
-        "title": "追溯性 — 植入式醫療器材",
-        "title_en": "Traceability — Implantable Medical Devices",
-        "title_ja": "トレーサビリティ — 植込み型医療機器",
-        "audit_impact": "critical",
-        "audit_question": (
-            "對於植入式醫療器材，追溯性紀錄是否包含所有可能導致醫療器材不滿足其"
-            "規定安全與效能要求的零件、材料及工作環境條件？"
-            "組織是否要求供應商維持追溯性紀錄？"
-        ),
-        "audit_questions": [
-            (
-                "對於植入式醫療器材，追溯性紀錄是否包含所有可能導致醫療器材不滿足其"
-                "規定安全與效能要求的零件、材料及工作環境條件？"
-                "組織是否要求供應商維持追溯性紀錄？"
-            ),
-            "植入物追溯性資料庫的存取控制與備份程序為何？如何確保長達產品使用壽命期間的紀錄可讀性？",
-            "依 ISO 13485:2016 §7.5.9.1，對於植入式醫療器材，追溯性紀錄是否包含所有可能導致器材不滿足安全與效能要求的零件、材料及工作環境條件？",
-            "植入物的配送（Distribution）紀錄是否足以識別特定批次產品流向的醫院和患者（在法規允許範圍內）？",
-            "組織是否要求植入物的分銷商或醫院維持植入記錄？相關要求是否納入合約或品質協議？",
-            "當植入物的關鍵零件供應商變更時，追溯性紀錄如何確保不同時期產品的零件來源可清楚區分？",
-            "植入物追溯性紀錄的保存期限如何確定（至少應涵蓋器材的預期使用壽命加上法規規定的年限）？",
-        ],
-        "expected_evidence": [
-            "植入物追溯性紀錄",
-            "供應商追溯性要求文件（如適用）",
-        ],
-        "audit_question_en": "Does the organization document the procedures for traceability? In defining traceability records, does the organization include records of the extent of traceability required by applicable regulatory requirements and records to enable identification of the components, materials, and conditions of the work environment used for manufacturing, if these could cause the medical device not to satisfy its specified safety and performance requirements?",
-        "audit_question_ja": "組織はトレーサビリティの手順を文書化しているか？トレーサビリティ記録を定義する際、組織は、適用される規制要求事項によって要求されるトレーサビリティの範囲の記録、及び、これらが医療機器の規定された安全性及び性能要求事項を満たさない原因となり得る場合には、製造に使用された構成部品、材料、及び作業環境の状態を識別できる記録を含めているか？",
-        "audit_questions_en": [
-            "Does the organization document the procedures for traceability? In defining traceability records, does the organization include records of the extent of traceability required by applicable regulatory requirements and records to enable identification of the components, materials, and conditions of the work environment used for manufacturing, if these could cause the medical device not to satisfy its specified safety and performance requirements?",
-            "Does traceability identify all critical components and raw materials? Does it include manufacturing environment conditions (temperature, humidity, cleanliness)?",
-            "Per ISO 13485:2016 §7.5.9.1, do traceability records include components, materials, and work environment conditions that may affect safety and performance?",
-            "Is the traceability of high-risk components (e.g., surgical implants) more stringent than that of general components? How is the identification level defined?",
-            "For components/materials supplied by a single supplier, is the traceability sufficient? Can specific batches be quickly identified for recall?",
-            "What is the strategy for preserving traceability records for the expected product service life? Are electronic records backed up?",
-            "Have there been instances where traceability failed? What were the root causes, and how has the procedure been improved?",
-        ],
-        "audit_questions_ja": [
-            "組織はトレーサビリティの手順を文書化しているか？トレーサビリティ記録を定義する際、組織は、適用される規制要求事項によって要求されるトレーサビリティの範囲の記録、及び、これらが医療機器の規定された安全性及び性能要求事項を満たさない原因となり得る場合には、製造に使用された構成部品、材料、及び作業環境の状態を識別できる記録を含めているか？",
-            "トレーサビリティはすべての重要部品及び原材料を識別しているか？製造環境条件（温度、湿度、清浄度）を含むか？",
-            "ISO 13485:2016 §7.5.9.1に従い、トレーサビリティ記録には、安全性及び性能に影響する可能性のある部品、材料、作業環境条件が含まれているか？",
-            "高リスク部品（手術用インプラント等）のトレーサビリティは一般部品より厳格か？識別水準はどのように定義されているか？",
-            "単一供給者から供給される部品／材料について、トレーサビリティは十分か？特定バッチをリコールのため迅速に識別できるか？",
-            "製品の想定サービス期間にわたるトレーサビリティ記録の保管戦略は何か？電子記録はバックアップされているか？",
-            "トレーサビリティが失敗した事例はあるか？根本原因は何で、手順はどのように改善されたか？",
-        ],
-        "expected_evidence_en": [
-            "Traceability procedure",
-            "Batch-component linkage records",
-        ],
-        "expected_evidence_ja": [
-            "トレーサビリティ手順書",
-            "バッチ―部品連結記録",
+            "トレーサビリティ記録",
         ],
     },
     "7.5.9.2": {
-        "title": "追溯性 — UDI",
-        "title_en": "Traceability — UDI",
-        "title_ja": "トレーサビリティ — UDI",
+        # 2026-12 renumbering: zh text of legacy 7.5.9.1 + en/ja text of legacy 7.5.9.2 (both described the implantable-device requirement).
+        "title": "追溯性 — 植入式醫療器材的特殊要求",
+        "title_en": "Traceability — Particular requirements for implantable medical devices",
+        "title_ja": "トレーサビリティ — 植込み型医療機器に関する固有の要求事項",
         "audit_impact": "critical",
-        "audit_question": ("組織是否建立符合適用法規要求的唯一裝置識別 (UDI) 系統？"),
+        "audit_question": "對於植入式醫療器材，追溯性所需的紀錄是否包含可能導致醫療器材不滿足其規定安全與性能要求的零組件、材料及工作環境條件？組織是否要求配送服務供應商或經銷商維持醫療器材的配送紀錄以利追溯，且該紀錄可供檢查？是否維持貨運包裝收貨人的名稱及地址紀錄？",
         "audit_questions": [
-            (
-                "組織是否識別、驗證、保護與保管顧客所提供的財產？"
-                "顧客財產發生遺失、損壞或不適用時，是否向顧客報告並維持紀錄？"
-            ),
-            "UDI 指派的錯誤防呆機制為何？UDI 數據庫的更新程序與責任人是否明確指定？",
-            "依 ISO 13485:2016 §7.5.9.2 及適用法規（如 EU MDR Article 27 或 FDA UDI Rule），組織是否建立符合法規要求的唯一裝置識別（UDI）系統？",
-            "UDI 的組成（DI + PI）是否符合適用法規及 IMDRF 指引？UDI 數據庫（如 GUDID、EUDAMED）的提交與更新程序為何？",
-            "標籤上的 UDI（Human Readable Interpretation + Automatic Identification）格式是否符合規範？最近一次標籤合規審查的結果為何？",
-            "UDI 變更（如產品版本更新、包裝變更）的觸發條件和更新程序為何？如何確保 UDI 數據庫同步更新？",
-            "如何確保整個供應鏈（包含轉銷商）正確使用 UDI？是否有監控機制確認標籤完整性？",
+            "對於植入式醫療器材，追溯性所需的紀錄是否包含可能導致醫療器材不滿足其規定安全與性能要求的零組件、材料及工作環境條件？組織是否要求配送服務供應商或經銷商維持醫療器材的配送紀錄以利追溯，且該紀錄可供檢查？是否維持貨運包裝收貨人的名稱及地址紀錄？",
+            "植入物追溯性資料的存取控制與備份程序為何？如何確保紀錄在器材使用壽命期間持續可讀？",
+            "依 ISO 13485:2016 §7.5.9.2，對於植入式醫療器材，追溯性紀錄是否包含所有可能導致器材不滿足安全與性能要求的零組件、材料及工作環境條件？",
+            "植入物的配送紀錄是否足以識別特定批次產品的流向（如醫院、經銷商），且包含貨運包裝收貨人的名稱及地址？",
+            "組織是否要求植入物的配送服務供應商或經銷商維持可供檢查的配送紀錄？相關要求是否納入合約或品質協議？",
+            "當植入物的關鍵零組件供應商變更時，追溯性紀錄如何確保不同時期產品的零組件來源可清楚區分？",
+            "植入式器材需要召回或矯正時，配送紀錄能否支援迅速識別所有受影響的產品？最近一次模擬召回的結果為何？",
         ],
         "expected_evidence": [
-            "UDI 指派程序與紀錄（如適用）",
+            "植入物追溯性紀錄（零組件、材料、工作環境條件）",
+            "配送紀錄（含貨運包裝收貨人名稱及地址）",
+            "對配送服務供應商/經銷商的配送紀錄要求（如品質協議）",
         ],
-        "audit_question_en": "For implantable medical devices, does the organization document the components, materials and conditions for the work environment used, if these could cause the medical device not to satisfy its specified safety and performance requirements? Does the organization require that its suppliers of distribution services or distributors maintain records of distribution of medical devices to allow traceability and that such records are available for inspection?",
-        "audit_question_ja": "植込み可能医療機器について、組織は、使用された構成部品、材料及び作業環境の状態が医療機器の規定された安全性及び性能要求事項を満たさない原因となり得る場合、これらを文書化しているか？組織は、流通サービスの供給者又は流通業者に対し、トレーサビリティを可能にするために医療機器の流通の記録を維持し、そのような記録が検査のために利用可能であることを要求しているか？",
+        "audit_question_en": "For implantable medical devices, do the records required for traceability include records of the components, materials and conditions for the work environment used, if these could cause the medical device not to satisfy its specified safety and performance requirements? Does the organization require that suppliers of distribution services or distributors maintain records of the distribution of medical devices to allow traceability and that these records are available for inspection? Are records of the name and address of the shipping package consignee maintained?",
+        "audit_question_ja": "植込み型医療機器について、トレーサビリティに必要な記録には、医療機器が規定された安全性及び性能の要求事項を満たさない原因となり得る場合、使用された構成部品、材料及び作業環境条件の記録が含まれているか？組織は、流通サービスの供給者又は流通業者に対し、トレーサビリティを可能にするために医療機器の流通記録を維持し、その記録を検査に利用可能とすることを要求しているか？出荷梱包の荷受人の名称及び住所の記録は維持されているか？",
         "audit_questions_en": [
-            "For implantable medical devices, does the organization document the components, materials and conditions for the work environment used, if these could cause the medical device not to satisfy its specified safety and performance requirements? Does the organization require that its suppliers of distribution services or distributors maintain records of distribution of medical devices to allow traceability and that such records are available for inspection?",
-            "For implantable medical devices, is the traceability extended to patient-level (distribution records)? Are distributor records complete and inspectable?",
-            "Per ISO 13485:2016 §7.5.9.2, for implantable medical devices, does the organization require distribution suppliers or distributors to maintain distribution records for traceability?",
-            "Are distribution records of implantable devices traceable to specific patients or recipients (e.g., hospitals, surgeons)?",
-            "Are all components, materials, and work environment conditions that may cause medical device non-conformity documented for implantable devices?",
-            "Do distribution records meet the regulatory requirements of the destination country (e.g., EUDAMED for EU MDR)?",
-            "When the implantable device needs recall or correction, are the distribution records able to support rapid identification of all affected units?",
+            "For implantable medical devices, do the records required for traceability include records of the components, materials and conditions for the work environment used, if these could cause the medical device not to satisfy its specified safety and performance requirements? Does the organization require that suppliers of distribution services or distributors maintain records of the distribution of medical devices to allow traceability and that these records are available for inspection? Are records of the name and address of the shipping package consignee maintained?",
+            "What are the access control and back-up procedures for implant traceability data? How is legibility of the records ensured throughout the lifetime of the device?",
+            "Per ISO 13485:2016 §7.5.9.2, for implantable medical devices, do the traceability records include all components, materials and work-environment conditions that could cause the device not to meet its safety and performance requirements?",
+            "Are the distribution records of implantable devices sufficient to identify where a specific batch went (e.g., hospitals, distributors), and do they include the name and address of the shipping package consignee?",
+            "Does the organization require suppliers of distribution services or distributors of implantable devices to maintain distribution records that are available for inspection? Are these requirements included in contracts or quality agreements?",
+            "When the supplier of a critical component of an implant changes, how do the traceability records keep the component sources of products from different periods clearly distinguishable?",
+            "When an implantable device needs recall or correction, can the distribution records support rapid identification of all affected units? What were the results of the most recent mock recall?",
         ],
         "audit_questions_ja": [
-            "植込み可能医療機器について、組織は、使用された構成部品、材料及び作業環境の状態が医療機器の規定された安全性及び性能要求事項を満たさない原因となり得る場合、これらを文書化しているか？組織は、流通サービスの供給者又は流通業者に対し、トレーサビリティを可能にするために医療機器の流通の記録を維持し、そのような記録が検査のために利用可能であることを要求しているか？",
-            "植込み可能医療機器について、トレーサビリティは患者レベル（流通記録）まで拡張されているか？流通業者記録は完全で検査可能か？",
-            "ISO 13485:2016 §7.5.9.2に従い、植込み可能医療機器について、組織は流通供給者又は流通業者にトレーサビリティのために流通記録の維持を要求しているか？",
-            "植込み可能機器の流通記録は特定の患者又は受領者（病院、外科医等）まで追跡可能か？",
-            "植込み可能機器について、医療機器の不適合の原因となり得るすべての部品、材料、作業環境条件は文書化されているか？",
-            "流通記録は仕向国の規制要求事項（EU MDRのEUDAMED等）に適合しているか？",
-            "植込み可能機器のリコール又は改修が必要な場合、流通記録は影響を受けるすべてのユニットの迅速な特定を支援できるか？",
+            "植込み型医療機器について、トレーサビリティに必要な記録には、医療機器が規定された安全性及び性能の要求事項を満たさない原因となり得る場合、使用された構成部品、材料及び作業環境条件の記録が含まれているか？組織は、流通サービスの供給者又は流通業者に対し、トレーサビリティを可能にするために医療機器の流通記録を維持し、その記録を検査に利用可能とすることを要求しているか？出荷梱包の荷受人の名称及び住所の記録は維持されているか？",
+            "植込み機器のトレーサビリティデータのアクセス制御及びバックアップ手順は何か？機器の耐用期間を通じて記録の可読性をどのように確実にしているか？",
+            "ISO 13485:2016 §7.5.9.2に従い、植込み型医療機器について、トレーサビリティ記録には機器が安全性及び性能の要求事項を満たさない原因となり得るすべての構成部品、材料及び作業環境条件が含まれているか？",
+            "植込み機器の流通記録は、特定バッチの製品の行先（病院、流通業者等）を特定するのに十分か？出荷梱包の荷受人の名称及び住所を含んでいるか？",
+            "組織は植込み機器の流通サービスの供給者又は流通業者に対し、検査に利用可能な流通記録の維持を要求しているか？その要求事項は契約又は品質取決めに含まれているか？",
+            "植込み機器の重要部品の供給者が変更された場合、トレーサビリティ記録は異なる時期の製品の部品供給元をどのように明確に区別できるようにしているか？",
+            "植込み型機器のリコール又は改修が必要な場合、流通記録は影響を受けるすべてのユニットの迅速な特定を支援できるか？直近の模擬リコールの結果はどうであったか？",
         ],
         "expected_evidence_en": [
-            "Implantable device distribution records (if applicable)",
+            "Implant traceability records (components, materials, work-environment conditions)",
+            "Distribution records (including name and address of the shipping package consignee)",
+            "Distribution-record requirements for distribution service suppliers/distributors (e.g., quality agreement)",
         ],
         "expected_evidence_ja": [
-            "植込み可能機器流通記録（該当する場合）",
+            "植込み機器トレーサビリティ記録（構成部品、材料、作業環境条件）",
+            "流通記録（出荷梱包の荷受人の名称及び住所を含む）",
+            "流通サービス供給者／流通業者への流通記録要求（品質取決め等）",
         ],
     },
     "7.5.10": {
@@ -3430,175 +3418,61 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         ],
     },
     "8.2.4": {
+        # 2026-12 renumbering: legacy 8.2.4 (primary) + 8.2.4.1 (audit criteria) + 8.2.4.2 (follow-up); ISO 13485:2016 8.2.4 has no sub-clauses.
         "title": "內部稽核",
-        "title_en": "Internal Audit",
+        "title_en": "Internal audit",
         "title_ja": "内部監査",
         "audit_impact": "major",
-        "audit_question": (
-            "組織是否依規劃的時間間隔執行內部稽核，以確定品質管理系統是否符合"
-            "規劃的安排、本標準的要求、適用法規要求、以及組織所建立的品質管理系統要求？"
-            "稽核方案的規劃是否考量過程與領域的狀態及重要性以及先前稽核結果？"
-        ),
+        "audit_question": "組織是否依規劃的時間間隔執行內部稽核，以確定品質管理系統是否符合規劃及文件化的安排、本標準要求、組織建立的品質管理系統要求及適用法規要求，並有效實施與維持？是否有文件化程序描述稽核規劃、執行、紀錄及報告的責任與要求？稽核方案是否考量受稽核過程與領域的狀態、重要性及先前稽核結果，並界定及記錄稽核準則、範圍、間隔與方法？稽核員的選擇與稽核的執行是否確保客觀與公正（稽核員不稽核自己的工作）？受稽核區域的管理階層是否確保無不當延遲地採取必要的改正與矯正措施，且後續活動包含驗證所採措施並報告驗證結果？",
         "audit_questions": [
-            (
-                "組織是否依規劃的時間間隔執行內部稽核，以確定品質管理系統是否符合"
-                "規劃的安排、本標準的要求、適用法規要求、以及組織所建立的品質管理系統要求？"
-                "稽核方案的規劃是否考量過程與領域的狀態及重要性以及先前稽核結果？"
-            ),
-            "稽核員的訓練與資格維持計畫為何？如何確保稽核問題的追蹤不流於形式？",
-            "依 ISO 13485:2016 §8.2.4，年度稽核計畫的規劃是否考量過程重要性、先前稽核結果和法規要求，且覆蓋所有 QMS 過程？",
-            "內部稽核計畫是否包含對外包過程和關鍵供應商的稽核？供應商稽核頻率的依據為何？",
-            "稽核發現的分級（如主要缺失 Major NC、次要缺失 Minor NC、觀察事項 OFI）標準是否文件化？",
-            "稽核後的矯正措施（CAPA）是否在規定時限內完成，且有效性被驗證？關閉標準為何？",
-            "依 ISO 13485:2016 §8.2.4，稽核方案的管理（規劃、執行、報告和改善）是否有專責人員負責，且程序文件化？",
+            "組織是否依規劃的時間間隔執行內部稽核，以確定品質管理系統是否符合規劃及文件化的安排、本標準要求、組織建立的品質管理系統要求及適用法規要求，並有效實施與維持？是否有文件化程序描述稽核規劃、執行、紀錄及報告的責任與要求？稽核方案是否考量受稽核過程與領域的狀態、重要性及先前稽核結果，並界定及記錄稽核準則、範圍、間隔與方法？稽核員的選擇與稽核的執行是否確保客觀與公正（稽核員不稽核自己的工作）？受稽核區域的管理階層是否確保無不當延遲地採取必要的改正與矯正措施，且後續活動包含驗證所採措施並報告驗證結果？",
+            "稽核方案是否以風險為基礎？高風險或先前有缺失的過程，稽核頻率與深度是否相應提高？",
+            "依 ISO 13485:2016 §8.2.4，每次稽核的準則、範圍、間隔與方法是否被界定並記錄？年度稽核方案是否涵蓋所有品質管理系統過程？",
+            "稽核員如何選派以確保客觀與公正？是否有機制確保稽核員不稽核自己的工作？稽核員的資格（訓練、經驗）如何維持？",
+            "稽核發現的分級（如主要缺失、次要缺失、觀察事項）標準是否文件化？稽核報告與紀錄是否完整保存且可追溯？",
+            "受稽核區域的管理階層如何確保無不當延遲地採取必要的改正與矯正措施？逾期未完成時的升級程序為何？",
+            "後續追蹤活動是否驗證所採措施的有效性並報告驗證結果？內部稽核結果是否輸入管理審查？",
         ],
         "expected_evidence": [
             "內部稽核程序書",
-            "年度稽核計畫",
-            "稽核報告",
-            "稽核發現追蹤紀錄",
+            "稽核方案/年度稽核計畫（含準則、範圍、間隔、方法）",
+            "內部稽核報告",
+            "稽核員資格與獨立性紀錄",
+            "稽核發現追蹤及矯正措施驗證紀錄",
         ],
-        "audit_question_en": "Does the organization conduct internal audits at planned intervals to determine whether the QMS conforms to planned and documented arrangements, requirements of this International Standard, QMS requirements established by the organization, and applicable regulatory requirements, and is effectively implemented and maintained? Does the organization document a procedure to describe the responsibilities and requirements for planning and conducting audits, and recording and reporting audit results?",
-        "audit_question_ja": "組織は、品質マネジメントシステムが計画され文書化された取決め、本国際規格の要求事項、組織によって確立された品質マネジメントシステム要求事項、及び適用される規制要求事項に適合しているかどうか、並びに有効に実施され維持されているかどうかを決定するために、計画された間隔で内部監査を実施しているか？組織は、監査の計画及び実施、並びに監査結果の記録及び報告に関する責任及び要求事項を記述した手順を文書化しているか？",
+        "audit_question_en": "Does the organization conduct internal audits at planned intervals to determine whether the QMS conforms to planned and documented arrangements, the requirements of this International Standard, QMS requirements established by the organization and applicable regulatory requirements, and is effectively implemented and maintained? Is there a documented procedure describing the responsibilities and requirements for planning, conducting, recording and reporting audits? Does the audit programme take into consideration the status and importance of the processes and areas to be audited and the results of previous audits, with audit criteria, scope, interval and methods defined and recorded? Do the selection of auditors and the conduct of audits ensure objectivity and impartiality (auditors do not audit their own work)? Does the management of the audited area ensure that necessary corrections and corrective actions are taken without undue delay, and do follow-up activities verify the actions taken and report the verification results?",
+        "audit_question_ja": "組織は、品質マネジメントシステムが計画され文書化された取決め、本国際規格の要求事項、組織が確立した品質マネジメントシステム要求事項及び適用される規制要求事項に適合し、有効に実施され維持されているかを判断するため、計画された間隔で内部監査を実施しているか？監査の計画、実施、記録及び報告に関する責任及び要求事項を記述した手順は文書化されているか？監査プログラムは、監査対象となるプロセス及び領域の状況と重要性並びに前回までの監査結果を考慮し、監査基準、範囲、間隔及び方法を定めて記録しているか？監査員の選定及び監査の実施は客観性及び公平性を確保しているか（監査員は自らの仕事を監査しない）？被監査領域の管理者は、必要な修正及び是正処置を不当な遅延なく実施することを確実にし、フォローアップ活動には実施した処置の検証及び検証結果の報告が含まれているか？",
         "audit_questions_en": [
-            "Does the organization conduct internal audits at planned intervals to determine whether the QMS conforms to planned and documented arrangements, requirements of this International Standard, QMS requirements established by the organization, and applicable regulatory requirements, and is effectively implemented and maintained? Does the organization document a procedure to describe the responsibilities and requirements for planning and conducting audits, and recording and reporting audit results?",
-            "Is the internal audit plan risk-based? Are the audit frequency, scope, and auditors arranged to ensure full QMS coverage?",
-            "Per ISO 13485:2016 §8.2.4, are internal audits conducted at planned intervals to determine QMS conformity and effectiveness? Is the audit procedure documented?",
-            "Are internal auditors independent of the area being audited? Are their qualifications (training, experience) sufficient?",
-            "Are internal audit findings handled via CAPA process? Are the corrective actions verified for effectiveness?",
-            "How is the periodic full coverage of the QMS by internal audits ensured? What is the audit cycle for each process?",
-            "Are internal audit results reported to management review? Are the root cause analyses of recurring findings conducted?",
+            "Does the organization conduct internal audits at planned intervals to determine whether the QMS conforms to planned and documented arrangements, the requirements of this International Standard, QMS requirements established by the organization and applicable regulatory requirements, and is effectively implemented and maintained? Is there a documented procedure describing the responsibilities and requirements for planning, conducting, recording and reporting audits? Does the audit programme take into consideration the status and importance of the processes and areas to be audited and the results of previous audits, with audit criteria, scope, interval and methods defined and recorded? Do the selection of auditors and the conduct of audits ensure objectivity and impartiality (auditors do not audit their own work)? Does the management of the audited area ensure that necessary corrections and corrective actions are taken without undue delay, and do follow-up activities verify the actions taken and report the verification results?",
+            "Is the audit programme risk-based? Are audit frequency and depth increased for high-risk processes or for processes with previous findings?",
+            "Per ISO 13485:2016 §8.2.4, are the audit criteria, scope, interval and methods defined and recorded for each audit? Does the annual audit programme cover all QMS processes?",
+            "How are auditors selected to ensure objectivity and impartiality? Is there a mechanism ensuring that auditors do not audit their own work? How are auditor qualifications (training, experience) maintained?",
+            "Are the criteria for grading audit findings (e.g., major NC, minor NC, observation) documented? Are audit reports and records complete, retained and traceable?",
+            "How does the management of the audited area ensure that necessary corrections and corrective actions are taken without undue delay? What is the escalation procedure when actions are overdue?",
+            "Do follow-up activities verify the effectiveness of the actions taken and report the verification results? Are internal audit results an input to management review?",
         ],
         "audit_questions_ja": [
-            "組織は、品質マネジメントシステムが計画され文書化された取決め、本国際規格の要求事項、組織によって確立された品質マネジメントシステム要求事項、及び適用される規制要求事項に適合しているかどうか、並びに有効に実施され維持されているかどうかを決定するために、計画された間隔で内部監査を実施しているか？組織は、監査の計画及び実施、並びに監査結果の記録及び報告に関する責任及び要求事項を記述した手順を文書化しているか？",
-            "内部監査計画はリスクに基づいているか？監査頻度、範囲、監査員は品質マネジメントシステム全体のカバレッジを確実にするよう計画されているか？",
-            "ISO 13485:2016 §8.2.4に従い、内部監査は計画された間隔で実施され、品質マネジメントシステムの適合性及び有効性を決定しているか？監査手順は文書化されているか？",
-            "内部監査員は監査対象領域から独立しているか？その適格性（訓練、経験）は十分か？",
-            "内部監査所見はCAPAプロセスを通じて処理されているか？是正処置の有効性は検証されているか？",
-            "内部監査による品質マネジメントシステムの定期的な完全カバレッジはどのように確実にされているか？各プロセスの監査周期は？",
-            "内部監査結果はマネジメントレビューに報告されているか？再発する所見の根本原因分析は実施されているか？",
+            "組織は、品質マネジメントシステムが計画され文書化された取決め、本国際規格の要求事項、組織が確立した品質マネジメントシステム要求事項及び適用される規制要求事項に適合し、有効に実施され維持されているかを判断するため、計画された間隔で内部監査を実施しているか？監査の計画、実施、記録及び報告に関する責任及び要求事項を記述した手順は文書化されているか？監査プログラムは、監査対象となるプロセス及び領域の状況と重要性並びに前回までの監査結果を考慮し、監査基準、範囲、間隔及び方法を定めて記録しているか？監査員の選定及び監査の実施は客観性及び公平性を確保しているか（監査員は自らの仕事を監査しない）？被監査領域の管理者は、必要な修正及び是正処置を不当な遅延なく実施することを確実にし、フォローアップ活動には実施した処置の検証及び検証結果の報告が含まれているか？",
+            "監査プログラムはリスクに基づいているか？高リスクのプロセス又は前回所見のあったプロセスについて、監査頻度及び深さは相応に高められているか？",
+            "ISO 13485:2016 §8.2.4に従い、各監査の監査基準、範囲、間隔及び方法は定められ記録されているか？年次監査プログラムは品質マネジメントシステムのすべてのプロセスを網羅しているか？",
+            "監査員は客観性及び公平性を確保するためにどのように選定されているか？監査員が自らの仕事を監査しないことを確実にする仕組みはあるか？監査員の力量（教育訓練、経験）はどのように維持されているか？",
+            "監査所見の分類基準（重大不適合、軽微不適合、観察事項等）は文書化されているか？監査報告書及び記録は完全な形で保管され追跡可能か？",
+            "被監査領域の管理者は、必要な修正及び是正処置が不当な遅延なく実施されることをどのように確実にしているか？期限超過時のエスカレーション手順は何か？",
+            "フォローアップ活動では、実施した処置の有効性を検証し、検証結果を報告しているか？内部監査結果はマネジメントレビューへのインプットとなっているか？",
         ],
         "expected_evidence_en": [
             "Internal audit procedure",
-            "Annual audit plan",
+            "Audit programme / annual audit plan (criteria, scope, interval, methods)",
             "Internal audit reports",
-            "Auditor qualification records",
+            "Auditor qualification and independence records",
+            "Audit finding follow-up and corrective action verification records",
         ],
         "expected_evidence_ja": [
             "内部監査手順書",
-            "年次監査計画",
+            "監査プログラム／年次監査計画（基準、範囲、間隔、方法）",
             "内部監査報告書",
-            "監査員適格性記録",
-        ],
-    },
-    "8.2.4.1": {
-        "title": "內部稽核 — 稽核準則",
-        "title_en": "Internal Audit — Audit Criteria",
-        "title_ja": "内部監査 — 監査基準",
-        "audit_impact": "major",
-        "audit_question": (
-            "是否界定稽核準則、範圍、頻率及方法？"
-            "稽核員的選擇及稽核的執行是否確保稽核過程的客觀性與公正性？"
-            "稽核員是否不稽核自己的工作？"
-        ),
-        "audit_questions": [
-            (
-                "是否界定稽核準則、範圍、頻率及方法？"
-                "稽核員的選擇及稽核的執行是否確保稽核過程的客觀性與公正性？"
-                "稽核員是否不稽核自己的工作？"
-            ),
-            "稽核準則的制定來源為何？如何確保稽核準則涵蓋最新的法規要求？稽核員的客觀性如何在實務中驗證？",
-            "依 ISO 13485:2016 §8.2.4，稽核範圍、準則、頻率和方法是否在稽核計畫中明確界定並被核准？",
-            "稽核準則（Audit Criteria）的更新機制為何？當相關法規或標準修訂時，稽核準則如何及時更新？",
-            "稽核員的培訓課程包含哪些要素（如 ISO 13485 標準知識、稽核技巧、產業知識）？培訓記錄如何維持？",
-            "跨部門或跨功能的聯合稽核如何規劃？如何確保多名稽核員對同一稽核發現的判斷具有一致性？",
-            "稽核前的文件審查（Document Review）是否作為稽核準備的標準步驟？哪些文件需要在現場稽核前預先審查？",
-        ],
-        "expected_evidence": [
-            "稽核員資格要求",
-            "稽核員獨立性紀錄",
-        ],
-        "audit_question_en": "Does the organization plan the audit programme, including frequency and methods, taking into consideration the status and importance of the processes and areas to be audited, as well as the results of previous audits? Are the audit criteria, scope, interval and methods defined and recorded?",
-        "audit_question_ja": "組織は、監査されるべきプロセス及び領域の状態及び重要性、並びに前回の監査の結果を考慮して、頻度及び方法を含む監査プログラムを計画しているか？監査の基準、範囲、間隔及び方法は定義され記録されているか？",
-        "audit_questions_en": [
-            "Does the organization plan the audit programme, including frequency and methods, taking into consideration the status and importance of the processes and areas to be audited, as well as the results of previous audits? Are the audit criteria, scope, interval and methods defined and recorded?",
-            "Is the audit program plan risk-based? Does the audit frequency of high-risk processes exceed that of low-risk processes?",
-            "Per ISO 13485:2016 §8.2.4.1, does the audit program plan include frequency and methods, considering process status, importance, and previous audit results?",
-            "Are audit criteria (standards, procedures, regulations) defined for each audit? Are they known to the auditee and auditor in advance?",
-            "How is the audit scope (e.g., sites, processes, time period) defined for each audit? Are the audit scope documented?",
-            "When previous audit results show concerns (e.g., repeated findings), does the audit frequency or depth adjust accordingly?",
-            "Is the audit method combination (document review, interview, observation, sampling) appropriate for each audit type?",
-        ],
-        "audit_questions_ja": [
-            "組織は、監査されるべきプロセス及び領域の状態及び重要性、並びに前回の監査の結果を考慮して、頻度及び方法を含む監査プログラムを計画しているか？監査の基準、範囲、間隔及び方法は定義され記録されているか？",
-            "監査プログラム計画はリスクに基づいているか？高リスクプロセスの監査頻度は低リスクプロセスを超えているか？",
-            "ISO 13485:2016 §8.2.4.1に従い、監査プログラム計画は頻度及び方法を含み、プロセス状態、重要性、前回監査結果を考慮しているか？",
-            "各監査の監査基準（規格、手順、法規制）は定義されているか？被監査者及び監査員に事前に周知されているか？",
-            "各監査の監査範囲（拠点、プロセス、期間等）はどのように定義されているか？監査範囲は文書化されているか？",
-            "前回の監査結果に懸念がある場合（繰り返される所見等）、監査頻度又は深さは相応に調整されているか？",
-            "各監査の種類に対する監査方法の組合せ（文書レビュー、インタビュー、観察、サンプリング）は適切か？",
-        ],
-        "expected_evidence_en": [
-            "Audit program",
-            "Audit criteria/scope documents",
-        ],
-        "expected_evidence_ja": [
-            "監査プログラム",
-            "監査基準／範囲文書",
-        ],
-    },
-    "8.2.4.2": {
-        "title": "內部稽核 — 矯正措施",
-        "title_en": "Internal Audit — Corrective Actions",
-        "title_ja": "内部監査 — 是正処置",
-        "audit_impact": "major",
-        "audit_question": (
-            "受稽核區域的管理階層是否確保適時採取矯正措施以消除已發現的不符合及其原因？"
-            "後續行動是否包含對所採措施的驗證及驗證結果的報告？"
-        ),
-        "audit_questions": [
-            (
-                "受稽核區域的管理階層是否確保適時採取矯正措施以消除已發現的不符合及其原因？"
-                "後續行動是否包含對所採措施的驗證及驗證結果的報告？"
-            ),
-            "矯正措施有效性驗證的方法與時間點如何確定？若矯正措施效果不佳，升級程序為何？",
-            "依 ISO 13485:2016 §8.2.4，受稽核區域的管理階層是否確保及時採取矯正措施消除不符合及其原因，且驗證所採措施的有效性？",
-            "矯正措施的實施期限如何設定？設定依據（如不符合的嚴重程度、根本原因複雜度）是否文件化？",
-            "稽核矯正措施的追蹤是否整合至 CAPA 系統？關閉流程的授權層級為何？",
-            "重複性稽核缺失（同一缺失在多次稽核中反覆出現）如何被識別和上報？升級處理機制為何？",
-            "內部稽核的矯正措施有效性如何在後續稽核中客觀驗證？是否有結構化的驗證清單？",
-        ],
-        "expected_evidence": [
-            "稽核矯正措施紀錄",
-            "矯正措施有效性驗證紀錄",
-        ],
-        "audit_question_en": "Does the organization document a procedure to describe the responsibilities and requirements for planning and conducting audits, and recording and reporting audit results? Does management responsible for the area being audited ensure that any necessary corrections and corrective actions are taken without undue delay to eliminate detected nonconformities and their causes? Do follow-up activities include the verification of the actions taken and the reporting of verification results? Are records maintained?",
-        "audit_question_ja": "組織は、監査の計画及び実施、並びに監査結果の記録及び報告に関する責任及び要求事項を記述した手順を文書化しているか？監査された領域を担当する管理者は、検出された不適合及びその原因を除去するために必要な是正及び是正処置が過度な遅延なく取られることを確実にしているか？フォローアップ活動には取られた処置の検証及び検証結果の報告が含まれているか？記録は維持されているか？",
-        "audit_questions_en": [
-            "Does the organization document a procedure to describe the responsibilities and requirements for planning and conducting audits, and recording and reporting audit results? Does management responsible for the area being audited ensure that any necessary corrections and corrective actions are taken without undue delay to eliminate detected nonconformities and their causes? Do follow-up activities include the verification of the actions taken and the reporting of verification results? Are records maintained?",
-            "Are the audit reports, audit findings, and follow-up actions complete? Is the management of the audited area required to implement corrective actions without delay?",
-            "Per ISO 13485:2016 §8.2.4.2, is the audit follow-up mechanism documented? Does it require verification of action effectiveness and reporting of verification results?",
-            "Are audit non-conformities classified (major, minor, observation)? Is the handling priority of each class defined?",
-            "How is the timeline for implementing corrective actions on audit non-conformities tracked? When not completed on time, what is the escalation procedure?",
-            "How is the effectiveness verification of the corrective action performed? Does the verification include both document review and on-site confirmation?",
-            "Are audit records retained according to the procedure? Are audit records complete and traceable?",
-        ],
-        "audit_questions_ja": [
-            "組織は、監査の計画及び実施、並びに監査結果の記録及び報告に関する責任及び要求事項を記述した手順を文書化しているか？監査された領域を担当する管理者は、検出された不適合及びその原因を除去するために必要な是正及び是正処置が過度な遅延なく取られることを確実にしているか？フォローアップ活動には取られた処置の検証及び検証結果の報告が含まれているか？記録は維持されているか？",
-            "監査報告書、監査所見、フォローアップ処置は完全か？被監査領域の管理者は遅延なく是正処置を実施することが要求されているか？",
-            "ISO 13485:2016 §8.2.4.2に従い、監査フォローアップ機構は文書化されているか？処置の有効性検証及び検証結果の報告が要求されているか？",
-            "監査不適合は分類されているか（重大、軽微、観察事項）？各分類の処理優先順位は定義されているか？",
-            "監査不適合に対する是正処置の実施期限はどのように追跡されているか？期限内に完了しない場合のエスカレーション手順は？",
-            "是正処置の有効性検証はどのように実施されているか？検証には文書レビュー及び現場確認の両方が含まれているか？",
-            "監査記録は手順に従って保管されているか？監査記録は完全で追跡可能か？",
-        ],
-        "expected_evidence_en": [
-            "Audit procedure",
-            "Audit findings tracking records",
-        ],
-        "expected_evidence_ja": [
-            "監査手順書",
-            "監査所見追跡記録",
+            "監査員の力量及び独立性の記録",
+            "監査所見のフォローアップ及び是正処置検証記録",
         ],
     },
     "8.2.5": {
@@ -3718,9 +3592,10 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "製品合否判定基準",
         ],
     },
-    "8.3": {
+    "8.3.1": {
+        # Was "8.3" before the 2026-12 ISO 13485:2016 renumbering.
         "title": "不合格品管制 — 一般",
-        "title_en": "Control of Nonconforming Products — General",
+        "title_en": "Control of nonconforming product — General",
         "title_ja": "不適合製品の管理 — 一般",
         "audit_impact": "critical",
         "audit_question": (
@@ -3733,7 +3608,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "是否建立不合格品管制及相關責任與權限的文件化程序？"
             ),
             "不合格品的識別標示與隔離措施如何防止意外使用？不合格品處理的決策授權層級為何？",
-            "依 ISO 13485:2016 §8.3，組織是否建立不合格品管制的文件化程序，確保不合格品被識別並防止非預期使用或交付？",
+            "依 ISO 13485:2016 §8.3.1，組織是否建立不合格品管制的文件化程序，確保不合格品被識別並防止非預期使用或交付？",
             "不合格品隔離區（Quarantine Area）的設置方式為何？如何確保隔離的有效性（防止人員誤取）？",
             "不合格品的分類（如廢棄、返工、讓步接收）決策者資格要求為何？各類決策的記錄要求為何？",
             "不合格品數量和類型的趨勢如何監測？趨勢分析結果是否被用於觸發 CAPA 或過程改善？",
@@ -3748,7 +3623,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         "audit_questions_en": [
             "Does the organization ensure that product which does not conform to product requirements is identified and controlled to prevent its unintended use or delivery? Does the organization document a procedure to define the controls and related responsibilities and authorities for the identification, documentation, segregation, evaluation, and disposition of nonconforming product?",
             "Is the non-conforming product control procedure complete? Does it cover identification, documentation, segregation, evaluation, and disposition?",
-            "Per ISO 13485:2016 §8.3, does the organization have a documented procedure for identification, documentation, segregation, evaluation, and disposition of non-conforming products?",
+            "Per ISO 13485:2016 §8.3.1, does the organization have a documented procedure for identification, documentation, segregation, evaluation, and disposition of non-conforming products?",
             "Is the identification (e.g., red tag, quarantine area) of non-conforming products clearly defined? Can it effectively prevent unintended use?",
             "How are the authorities for non-conforming product disposition (acceptance under concession, rework, scrap) distributed among different roles?",
             "How are non-conforming products handled during manufacturing, pre-shipment, and post-shipment stages? Are the procedures different for each stage?",
@@ -3757,7 +3632,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
         "audit_questions_ja": [
             "組織は、製品要求事項に適合しない製品が、その意図しない使用又は引渡しを防止するために識別され管理されることを確実にしているか？組織は、不適合製品の識別、文書化、分離、評価、及び処理のための管理並びに関連する責任及び権限を定義する手順を文書化しているか？",
             "不適合製品管理手順は完全か？識別、文書化、分離、評価、処理を網羅しているか？",
-            "ISO 13485:2016 §8.3に従い、組織は不適合製品の識別、文書化、分離、評価、処理のための文書化手順を有しているか？",
+            "ISO 13485:2016 §8.3.1に従い、組織は不適合製品の識別、文書化、分離、評価、処理のための文書化手順を有しているか？",
             "不適合製品の識別（赤タグ、隔離区域等）は明確に定義されているか？意図しない使用を有効に防止できるか？",
             "不適合製品の処理（特別採用、手直し、廃棄等）に対する権限は異なる役割間でどのように配分されているか？",
             "製造中、出荷前、出荷後の各段階における不適合製品はどのように処理されているか？各段階で手順は異なるか？",
@@ -3772,170 +3647,105 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
             "不適合製品記録",
         ],
     },
-    "8.3.1": {
-        "title": "不合格品管制 — 交付前",
-        "title_en": "Control of Nonconforming Products — Before Delivery",
-        "title_ja": "不適合製品の管理 — 引渡し前",
-        "audit_impact": "critical",
-        "audit_question": (
-            "組織是否以一種或多種方式處理不合格品：採取措施消除已發現的不符合、"
-            "授權讓步使用/放行/接收、採取措施排除其原來預期使用或應用？"
-            "是否維持不符合性質及所採取後續措施的紀錄？"
-        ),
-        "audit_questions": [
-            (
-                "組織是否以一種或多種方式處理不合格品：採取措施消除已發現的不符合、"
-                "授權讓步使用/放行/接收、採取措施排除其原來預期使用或應用？"
-                "是否維持不符合性質及所採取後續措施的紀錄？"
-            ),
-            "讓步接收的授權層級與限制條件為何？如何追蹤讓步接收的累積頻率以避免系統性問題被忽視？",
-            "依 ISO 13485:2016 §8.3，在交付前發現的不合格品，組織是否以一種或多種方式處理：消除不符合、授權讓步使用、或排除其原本預期用途？",
-            "讓步接收（Concession/Deviation）是否要求風險評估作為決策依據？評估範本或標準是否存在？",
-            "不合格品的返工程序是否確保返工品再次經過原有（或更嚴格）的驗收準則檢驗？",
-            "不合格品處理紀錄（如 NCR）是否包含不符合描述、根本原因初評、處置決策及核准人？紀錄格式是否標準化？",
-            "不合格品的廢棄處置（包含識別、隔離和最終處置）是否有防止廢棄品被誤用的管控措施？",
-        ],
-        "expected_evidence": [
-            "不合格品處理/讓步紀錄",
-            "不合格品識別標示",
-        ],
-        "audit_question_en": "Does the organization establish actions to deal with nonconforming product by one or more of the following ways: taking action to eliminate the detected nonconformity; taking action to preclude its original intended use or application; authorizing its use, release, or acceptance under concession? Does the organization ensure that nonconforming product is accepted by concession only if the justification is provided, approval is obtained, and applicable regulatory requirements are met?",
-        "audit_question_ja": "組織は、次の1つ又はそれ以上の方法で不適合製品に対処するための処置を確立しているか。検出された不適合を除去するための処置を取ること、その当初の意図された使用又は適用を排除するための処置を取ること、特別採用の下での使用、出荷、又は受入を許可すること。組織は、正当化が提供され、承認が得られ、適用される規制要求事項が満たされた場合にのみ、不適合製品が特別採用によって受け入れられることを確実にしているか？",
-        "audit_questions_en": [
-            "Does the organization establish actions to deal with nonconforming product by one or more of the following ways: taking action to eliminate the detected nonconformity; taking action to preclude its original intended use or application; authorizing its use, release, or acceptance under concession? Does the organization ensure that nonconforming product is accepted by concession only if the justification is provided, approval is obtained, and applicable regulatory requirements are met?",
-            "Are the actions for non-conforming products documented (eliminate, preclude use, accept under concession)? Are approval levels clearly defined?",
-            "Per ISO 13485:2016 §8.3.1, are non-conforming product actions documented, covering elimination, use/application prohibition, and concession acceptance (only with justification and approval)?",
-            "When non-conforming product is accepted under concession, are the justification, approval, and regulatory compliance documented?",
-            "Does the concession acceptance procedure consider the potential risk to patients/users? Is the risk assessment documented?",
-            "What are the criteria for declaring a product to be precluded from its original intended use? Is the alternative use documented?",
-            "When non-conforming product is eliminated (e.g., scrapped), how is the disposal documented? Is there a traceable scrap record?",
-        ],
-        "audit_questions_ja": [
-            "組織は、次の1つ又はそれ以上の方法で不適合製品に対処するための処置を確立しているか。検出された不適合を除去するための処置を取ること、その当初の意図された使用又は適用を排除するための処置を取ること、特別採用の下での使用、出荷、又は受入を許可すること。組織は、正当化が提供され、承認が得られ、適用される規制要求事項が満たされた場合にのみ、不適合製品が特別採用によって受け入れられることを確実にしているか？",
-            "不適合製品に対する処置は文書化されているか（除去、使用排除、特別採用受入）？承認レベルは明確に定義されているか？",
-            "ISO 13485:2016 §8.3.1に従い、不適合製品の処置は文書化されているか、除去、使用／適用禁止、特別採用受入（正当化及び承認の場合のみ）を網羅しているか？",
-            "不適合製品が特別採用で受け入れられる場合、正当化、承認、規制適合性は文書化されているか？",
-            "特別採用受入手順は患者／利用者への潜在的リスクを考慮しているか？リスク評価は文書化されているか？",
-            "製品が当初の意図された使用から排除されると宣言される基準は何か？代替使用は文書化されているか？",
-            "不適合製品が除去される場合（廃棄等）、処分はどのように文書化されているか？追跡可能な廃棄記録はあるか？",
-        ],
-        "expected_evidence_en": [
-            "Non-conforming product action procedure",
-            "Concession approval records",
-        ],
-        "expected_evidence_ja": [
-            "不適合製品処置手順書",
-            "特別採用承認記録",
-        ],
-    },
     "8.3.2": {
-        "title": "不合格品管制 — 交付後",
-        "title_en": "Control of Nonconforming Products — After Delivery",
-        "title_ja": "不適合製品の管理 — 引渡し後",
+        # 2026-12 renumbering: legacy 8.3.1 (before delivery, primary) + 8.3.3 (concession); concession is part of ISO 13485:2016 8.3.2.
+        "title": "不合格品管制 — 交付前發現不合格品的處置",
+        "title_en": "Actions in response to nonconforming product detected before delivery",
+        "title_ja": "不適合製品の管理 — 引渡し前に検出された不適合製品への処置",
         "audit_impact": "critical",
-        "audit_question": (
-            "當交付或開始使用後才偵測到不合格品時，組織是否採取與不符合的影響"
-            "（或潛在影響）相稱的措施？"
-            "是否維持所採取措施的紀錄？"
-        ),
+        "audit_question": "對於交付前發現的不合格品，組織是否以一種或多種方式處理：採取措施消除已發現的不符合、採取措施排除其原預期使用或應用、或授權在讓步下使用、放行或接收？讓步接收是否僅在提供理由、取得核准且符合適用法規要求時才允許？是否維持讓步接收及授權讓步人員身分的紀錄？",
         "audit_questions": [
-            (
-                "當交付或開始使用後才偵測到不合格品時，組織是否採取與不符合的影響"
-                "（或潛在影響）相稱的措施？"
-                "是否維持所採取措施的紀錄？"
-            ),
-            "市場不合格品召回決策的觸發條件與評估流程為何？如何確保召回行動的有效性被追蹤？",
-            "依 ISO 13485:2016 §8.3，交付後發現不合格品時，組織是否採取與不符合影響（或潛在影響）相稱的措施，並維持所採取措施的紀錄？",
-            "市場反饋（如客訴、服務報告）中發現的可能不合格品，如何觸發正式的不合格品評估程序？",
-            "當評估確認需要採取 Field Safety Corrective Action（FSCA）時，行動計畫的制定和核准流程為何？",
-            "召回行動的執行效率如何評估（如召回率、完成率）？評估結果如何被報告給管理階層？",
-            "交付後不合格品的紀錄（如事件報告、FSCA 文件）保存期限和存放位置是否符合法規要求？",
+            "對於交付前發現的不合格品，組織是否以一種或多種方式處理：採取措施消除已發現的不符合、採取措施排除其原預期使用或應用、或授權在讓步下使用、放行或接收？讓步接收是否僅在提供理由、取得核准且符合適用法規要求時才允許？是否維持讓步接收及授權讓步人員身分的紀錄？",
+            "讓步接收的授權層級與限制條件為何？如何追蹤讓步接收的累積頻率，以避免系統性問題被忽視？",
+            "依 ISO 13485:2016 §8.3.2，對於交付前發現的不合格品，組織是否以消除不符合、排除其原預期用途或授權讓步等一種或多種方式處理，並維持相關紀錄？",
+            "讓步接收是否要求以風險評估作為決策依據，並確認符合適用法規要求？是否有評估範本或準則？",
+            "讓步紀錄是否清楚說明不符合的性質、理由、核准結果及授權讓步人員的身分？",
+            "對於需要主管機關或顧客核准/通知的讓步，識別與通報程序為何？是否有相關案例紀錄？",
+            "當不合格品被判定排除原預期用途或報廢時，如何識別、隔離並記錄其處置，以防止被誤用？",
         ],
         "expected_evidence": [
-            "交付後不合格品處理紀錄",
-            "產品召回/矯正程序（如適用）",
+            "不合格品處置紀錄（消除、排除原預期用途或讓步）",
+            "讓步核准紀錄（含理由及授權人身分）",
         ],
-        "audit_question_en": "Does the organization ensure that nonconforming product detected before delivery is either corrected or excluded from its intended use? Does the organization retain records including the nature of the nonconformities, the actions taken, and concessions obtained?",
-        "audit_question_ja": "組織は、引渡し前に検出された不適合製品が、是正されるか又はその意図された使用から除外されることを確実にしているか？組織は、不適合の性質、取られた処置、及び得られた特別採用を含む記録を保持しているか？",
+        "audit_question_en": "Does the organization deal with nonconforming product detected before delivery by one or more of the following ways: taking action to eliminate the detected nonconformity; taking action to preclude its original intended use or application; authorizing its use, release or acceptance under concession? Does the organization ensure that nonconforming product is accepted by concession only if the justification is provided, approval is obtained and applicable regulatory requirements are met? Are records of the acceptance by concession and the identity of the person authorizing the concession maintained?",
+        "audit_question_ja": "引渡し前に検出された不適合製品について、組織は次の一つ又はそれ以上の方法で処理しているか。検出された不適合を除去するための処置、その当初の意図された使用又は適用を排除するための処置、特別採用の下での使用、リリース又は受入の許可。組織は、正当性が示され、承認が得られ、適用される規制要求事項が満たされた場合にのみ、不適合製品が特別採用によって受け入れられることを確実にしているか？特別採用による受入及び特別採用を許可した者の識別の記録は維持されているか？",
         "audit_questions_en": [
-            "Does the organization ensure that nonconforming product detected before delivery is either corrected or excluded from its intended use? Does the organization retain records including the nature of the nonconformities, the actions taken, and concessions obtained?",
-            "How is the non-conforming product detected before delivery handled? Is correction or exclusion from intended use systematically implemented?",
-            "Per ISO 13485:2016 §8.3.2, are non-conforming products detected before delivery either corrected or excluded from intended use? Are records (nature of non-conformity, actions, concessions) retained?",
-            "When non-conforming product is corrected by rework, is the rework validated? Is the reworked product subject to the same acceptance criteria?",
-            "How is the effectiveness of correction/exclusion verified before re-release? Is the re-inspection documented?",
-            "Do the records include the nature of the non-conformities, actions taken, and concessions obtained? Are they complete and traceable?",
-            "Is the impact of the non-conformity on other related batches or units assessed? How are the findings extended?",
+            "Does the organization deal with nonconforming product detected before delivery by one or more of the following ways: taking action to eliminate the detected nonconformity; taking action to preclude its original intended use or application; authorizing its use, release or acceptance under concession? Does the organization ensure that nonconforming product is accepted by concession only if the justification is provided, approval is obtained and applicable regulatory requirements are met? Are records of the acceptance by concession and the identity of the person authorizing the concession maintained?",
+            "What are the authorization levels and limiting conditions for acceptance under concession? How is the cumulative frequency of concessions tracked so that systemic problems are not overlooked?",
+            "Per ISO 13485:2016 §8.3.2, does the organization deal with nonconforming product detected before delivery by eliminating the nonconformity, precluding its original intended use or authorizing a concession, and are the related records maintained?",
+            "Does acceptance under concession require a risk assessment as the basis for the decision and confirmation that applicable regulatory requirements are met? Is there an assessment template or criteria?",
+            "Do concession records clearly state the nature of the nonconformity, the justification, the approval and the identity of the person authorizing the concession?",
+            "For concessions requiring approval by, or notification to, a regulatory authority or the customer, what is the identification and notification procedure? Are there records of such cases?",
+            "When nonconforming product is precluded from its original intended use or scrapped, how is it identified, segregated and its disposition recorded to prevent inadvertent use?",
         ],
         "audit_questions_ja": [
-            "組織は、引渡し前に検出された不適合製品が、是正されるか又はその意図された使用から除外されることを確実にしているか？組織は、不適合の性質、取られた処置、及び得られた特別採用を含む記録を保持しているか？",
-            "引渡し前に検出された不適合製品はどのように処理されているか？是正又は意図された使用からの除外は体系的に実施されているか？",
-            "ISO 13485:2016 §8.3.2に従い、引渡し前に検出された不適合製品は是正される又は意図された使用から除外されるか？記録（不適合の性質、処置、特別採用）は保管されているか？",
-            "不適合製品が手直しで是正される場合、手直しはバリデーションされているか？手直し製品は同じ合否判定基準の対象か？",
-            "再出荷前、是正／除外の有効性はどのように検証されているか？再検査は文書化されているか？",
-            "記録には不適合の性質、取られた処置、得られた特別採用が含まれているか？完全で追跡可能か？",
-            "不適合が他の関連バッチ又はユニットに与える影響は評価されているか？知見はどのように展開されているか？",
+            "引渡し前に検出された不適合製品について、組織は次の一つ又はそれ以上の方法で処理しているか。検出された不適合を除去するための処置、その当初の意図された使用又は適用を排除するための処置、特別採用の下での使用、リリース又は受入の許可。組織は、正当性が示され、承認が得られ、適用される規制要求事項が満たされた場合にのみ、不適合製品が特別採用によって受け入れられることを確実にしているか？特別採用による受入及び特別採用を許可した者の識別の記録は維持されているか？",
+            "特別採用の承認レベル及び制限条件は何か？特別採用の累積頻度はどのように追跡され、体系的な問題の見落としを防いでいるか？",
+            "ISO 13485:2016 §8.3.2に従い、組織は引渡し前に検出された不適合製品を、不適合の除去、当初の意図された使用の排除又は特別採用の許可の一つ以上の方法で処理し、関連記録を維持しているか？",
+            "特別採用は、判断根拠としてのリスク評価及び適用される規制要求事項への適合確認を要求しているか？評価様式又は基準は存在するか？",
+            "特別採用記録には、不適合の性質、正当性、承認結果及び特別採用を許可した者の識別が明確に記載されているか？",
+            "規制当局又は顧客の承認／通知が必要な特別採用について、識別及び通知の手順は何か？該当事例の記録はあるか？",
+            "不適合製品が当初の意図された使用から排除される又は廃棄される場合、誤使用を防止するため、どのように識別、隔離され、その処置が記録されているか？",
         ],
         "expected_evidence_en": [
-            "Pre-delivery non-conformity records",
-            "Correction/exclusion records",
+            "Nonconforming product disposition records (elimination, preclusion of intended use or concession)",
+            "Concession approval records (including justification and identity of the authorizing person)",
         ],
         "expected_evidence_ja": [
-            "引渡し前不適合記録",
-            "是正／除外記録",
+            "不適合製品の処置記録（除去、意図された使用の排除又は特別採用）",
+            "特別採用承認記録（正当性及び許可者の識別を含む）",
         ],
     },
     "8.3.3": {
-        "title": "不合格品管制 — 讓步",
-        "title_en": "Control of Nonconforming Products — Concession",
-        "title_ja": "不適合製品の管理 — 特別採用",
+        # 2026-12 renumbering: zh text of legacy 8.3.2 + en/ja text of legacy 8.3.3 (both described the after-delivery requirement).
+        "title": "不合格品管制 — 交付後發現不合格品的處置",
+        "title_en": "Actions in response to nonconforming product detected after delivery",
+        "title_ja": "不適合製品の管理 — 引渡し後に検出された不適合製品への処置",
         "audit_impact": "critical",
-        "audit_question": (
-            "讓步使用/放行/接收是否只在滿足法規要求、"
-            "經授權人員核准、且有理由說明的情況下才被接受？"
-        ),
+        "audit_question": "當交付或開始使用後才偵測到不合格品時，組織是否採取與不符合的影響（或潛在影響）相稱的措施，並維持所採取措施的紀錄？是否依適用法規要求建立發布忠告性通知的文件化程序，且該程序可隨時付諸實施？是否維持與發布忠告性通知相關措施的紀錄？",
         "audit_questions": [
-            (
-                "讓步使用/放行/接收是否只在滿足法規要求、"
-                "經授權人員核准、且有理由說明的情況下才被接受？"
-            ),
-            "讓步授權人員的資格要求為何？讓步決策是否有獨立審查機制以防止授權濫用？",
-            "依 ISO 13485:2016 §8.3，讓步使用/放行/接收是否僅在符合法規要求、經授權人員核准且有理由說明的情況下才被接受？",
-            "顧客讓步（Customer Concession/Waiver）的申請和核准程序為何？顧客核准文件如何保存？",
-            "讓步接收的記錄是否清楚說明不符合的性質、影響評估、批准理由及核准人員？",
-            "對於需要法規主管機關批准或通知的讓步，識別和通報程序為何？是否有相關案例記錄？",
-            "讓步數量和類型的統計分析是否定期進行？是否設有讓步接受率的警戒門檻以觸發系統性改善？",
+            "當交付或開始使用後才偵測到不合格品時，組織是否採取與不符合的影響（或潛在影響）相稱的措施，並維持所採取措施的紀錄？是否依適用法規要求建立發布忠告性通知的文件化程序，且該程序可隨時付諸實施？是否維持與發布忠告性通知相關措施的紀錄？",
+            "市場不合格品召回決策的觸發條件與評估流程為何？如何追蹤召回行動的有效性？",
+            "依 ISO 13485:2016 §8.3.3，交付後發現不合格品時，組織是否採取與其影響相稱的措施？發布忠告性通知的程序是否文件化且可隨時實施？",
+            "市場回饋（如客訴、服務報告）中發現的可能不合格品，如何觸發正式的不合格品評估程序？",
+            "忠告性通知程序是否與適用法規要求（如 FDA 召回、EU MDR 現場安全矯正措施 FSCA）一致？FSCA 行動計畫的制定與核准流程為何？",
+            "交付後不合格品資訊如何傳達給經銷商與使用者？溝通紀錄是否可追溯，且回應時限符合法規要求？",
+            "交付後不合格品的紀錄（如事件報告、忠告性通知、FSCA 文件）保存期限與存放位置是否符合法規要求？",
         ],
         "expected_evidence": [
-            "讓步核准紀錄",
-            "讓步理由說明文件",
+            "交付後不合格品處理紀錄",
+            "忠告性通知發布程序",
+            "忠告性通知/召回措施紀錄（如適用）",
         ],
-        "audit_question_en": "When nonconforming product is detected after delivery or use has started, does the organization take action appropriate to the effects, or potential effects, of the nonconformity? Does the organization retain records of the actions taken? Does the organization document procedures for issuing advisory notices in accordance with applicable regulatory requirements?",
-        "audit_question_ja": "引渡し後又は使用開始後に不適合製品が検出された場合、組織は不適合の影響又は潜在的影響に適切な処置を取っているか？組織は取られた処置の記録を保持しているか？組織は、適用される規制要求事項に従って勧告通知を発行する手順を文書化しているか？",
+        "audit_question_en": "When nonconforming product is detected after delivery or use has started, does the organization take action appropriate to the effects, or potential effects, of the nonconformity and maintain records of the actions taken? Has the organization documented procedures for issuing advisory notices in accordance with applicable regulatory requirements, capable of being put into effect at any time? Are records of actions relating to the issuance of advisory notices maintained?",
+        "audit_question_ja": "引渡し後又は使用開始後に不適合製品が検出された場合、組織は不適合の影響又は潜在的影響に応じた処置を取り、取った処置の記録を維持しているか？組織は、適用される規制要求事項に従って勧告通知を発行する手順を文書化し、その手順はいつでも実施できるようになっているか？勧告通知の発行に関する処置の記録は維持されているか？",
         "audit_questions_en": [
-            "When nonconforming product is detected after delivery or use has started, does the organization take action appropriate to the effects, or potential effects, of the nonconformity? Does the organization retain records of the actions taken? Does the organization document procedures for issuing advisory notices in accordance with applicable regulatory requirements?",
-            "When non-conforming products are detected post-delivery, are appropriate actions taken (recall, advisory notice, field safety corrective action)? Are records retained?",
-            "Per ISO 13485:2016 §8.3.3, when non-conforming product is detected after delivery, are actions appropriate to effects taken? Is the advisory notice procedure documented?",
-            "Is the advisory notice procedure consistent with applicable regulatory requirements (e.g., FDA recall, EU MDR FSCA)?",
-            "When products need to be recalled, is the recall effectiveness tracked? What is the recall effectiveness threshold?",
-            "How is the timeline for responding to post-delivery non-conformities? Does it meet regulatory timeline requirements?",
-            "How is the post-delivery non-conformity information shared with distributors and users? Is the communication traceable?",
+            "When nonconforming product is detected after delivery or use has started, does the organization take action appropriate to the effects, or potential effects, of the nonconformity and maintain records of the actions taken? Has the organization documented procedures for issuing advisory notices in accordance with applicable regulatory requirements, capable of being put into effect at any time? Are records of actions relating to the issuance of advisory notices maintained?",
+            "What are the triggers and the evaluation process for deciding to recall nonconforming product from the market? How is the effectiveness of the recall tracked?",
+            "Per ISO 13485:2016 §8.3.3, when nonconforming product is detected after delivery, are actions appropriate to its effects taken? Is the advisory notice procedure documented and capable of being put into effect at any time?",
+            "How does a possible nonconformity identified from market feedback (e.g., complaints, service reports) trigger the formal nonconforming product evaluation?",
+            "Is the advisory notice procedure consistent with applicable regulatory requirements (e.g., FDA recall, EU MDR field safety corrective action, FSCA)? How is an FSCA action plan prepared and approved?",
+            "How is information on nonconforming product detected after delivery communicated to distributors and users? Are the communications traceable, and do response times meet regulatory timelines?",
+            "Do the retention period and storage location of records of nonconforming product detected after delivery (e.g., event reports, advisory notices, FSCA files) meet regulatory requirements?",
         ],
         "audit_questions_ja": [
-            "引渡し後又は使用開始後に不適合製品が検出された場合、組織は不適合の影響又は潜在的影響に適切な処置を取っているか？組織は取られた処置の記録を保持しているか？組織は、適用される規制要求事項に従って勧告通知を発行する手順を文書化しているか？",
-            "引渡し後に不適合製品が検出された場合、適切な処置（リコール、勧告通知、現地安全是正処置等）が取られているか？記録は保管されているか？",
-            "ISO 13485:2016 §8.3.3に従い、引渡し後に不適合製品が検出された場合、影響に応じた処置が取られているか？勧告通知手順は文書化されているか？",
-            "勧告通知手順は適用法規制要求事項（FDA Recall、EU MDR FSCA等）と整合しているか？",
-            "製品のリコールが必要な場合、リコールの有効性は追跡されているか？リコール有効性の閾値は何か？",
-            "引渡し後不適合への対応期限は？規制期限要求を満たしているか？",
-            "引渡し後不適合情報は流通業者及び利用者とどのように共有されているか？コミュニケーションは追跡可能か？",
+            "引渡し後又は使用開始後に不適合製品が検出された場合、組織は不適合の影響又は潜在的影響に応じた処置を取り、取った処置の記録を維持しているか？組織は、適用される規制要求事項に従って勧告通知を発行する手順を文書化し、その手順はいつでも実施できるようになっているか？勧告通知の発行に関する処置の記録は維持されているか？",
+            "市場の不適合製品をリコールする判断のトリガー条件及び評価プロセスは何か？リコールの有効性はどのように追跡されているか？",
+            "ISO 13485:2016 §8.3.3に従い、引渡し後に不適合製品が検出された場合、影響に応じた処置が取られているか？勧告通知の手順は文書化され、いつでも実施できるようになっているか？",
+            "市場からのフィードバック（苦情、サービス報告等）で判明した不適合の可能性は、どのように正式な不適合製品評価手順を起動しているか？",
+            "勧告通知手順は適用される規制要求事項（FDAリコール、EU MDRの現場安全是正処置（FSCA）等）と整合しているか？FSCA行動計画はどのように作成され承認されているか？",
+            "引渡し後に検出された不適合製品の情報は流通業者及び使用者にどのように伝達されているか？コミュニケーションは追跡可能で、対応期限は規制上の期限を満たしているか？",
+            "引渡し後の不適合製品に関する記録（事象報告、勧告通知、FSCA文書等）の保管期間及び保管場所は規制要求事項を満たしているか？",
         ],
         "expected_evidence_en": [
-            "Post-delivery non-conformity handling procedure",
-            "Advisory notice records (if applicable)",
+            "Records of actions on nonconforming product detected after delivery",
+            "Advisory notice issuance procedure",
+            "Advisory notice / recall action records (if applicable)",
         ],
         "expected_evidence_ja": [
-            "引渡し後不適合処理手順書",
-            "勧告通知記録（該当する場合）",
+            "引渡し後不適合製品の処置記録",
+            "勧告通知発行手順書",
+            "勧告通知／リコール処置記録（該当する場合）",
         ],
     },
     "8.3.4": {
@@ -3955,7 +3765,7 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
                 "返工是否考量其對產品的不利影響？"
             ),
             "返工對產品的潛在風險如何在返工前評估？返工作業指導書的版本管制如何確保？",
-            "依 ISO 13485:2016 §8.3，組織是否依文件化程序進行返工，且返工後依據原有（或更嚴格）的準則重新檢查，並考量返工對產品的不利影響？",
+            "依 ISO 13485:2016 §8.3.4，組織是否依文件化程序進行返工，且返工後依據原有（或更嚴格）的準則重新檢查，並考量返工對產品的不利影響？",
             "返工前是否進行可行性評估，以確認返工不會對產品安全性、有效性或符合性造成不利影響？",
             "返工紀錄是否包含返工的原因、批准、方法、操作人員及再檢驗結果？紀錄與原始批次紀錄如何連結？",
             "返工過程使用的工具、設備和材料是否受到管制，確保其品質狀態符合返工要求？",
@@ -4243,6 +4053,80 @@ ISO_13485_CHECKLIST: dict[str, dict] = {
     },
 }
 
+# ------------------------------------------------------------
+# Import-time guard: the checklist must follow ISO 13485:2016 numbering
+# ------------------------------------------------------------
+# The pre-2026-12 checklist mixed ISO 13485:2003 clause numbers with 2016
+# content (71 entries, 18 of them misnumbered or not clauses of the standard).
+# Every verdict, report row and regulation mapping is keyed by these ids, so a
+# checklist that drifts from the standard again must fail loudly at import
+# instead of silently producing reports against the wrong clauses.
+
+_CHECKLIST_REQUIRED_KEYS: tuple[str, ...] = (
+    "title", "title_en", "title_ja", "audit_impact",
+    "audit_question", "audit_question_en", "audit_question_ja",
+    "audit_questions", "audit_questions_en", "audit_questions_ja",
+    "expected_evidence", "expected_evidence_en", "expected_evidence_ja",
+)
+_CHECKLIST_LANG_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("audit_questions", "audit_questions_en", "audit_questions_ja"),
+    ("expected_evidence", "expected_evidence_en", "expected_evidence_ja"),
+)
+
+
+def validate_checklist_numbering(checklist: Optional[dict] = None) -> None:
+    """Raise ``RuntimeError`` unless the checklist matches ISO 13485:2016.
+
+    Checks ``checklist`` (default: ``ISO_13485_CHECKLIST``):
+
+    * its keys are exactly ``ISO_13485_2016_CLAUSES``, in the same order;
+    * every entry has a non-empty value for each required key in zh/en/ja;
+    * the zh/en/ja question pools and expected-evidence lists of an entry
+      have the same length — the evidence count drives the found/expected
+      verdict maths, and Side-A question rotation picks the same index in
+      every language.
+
+    Called once at import so a broken checklist can never be loaded silently.
+    """
+    data = ISO_13485_CHECKLIST if checklist is None else checklist
+    problems: list[str] = []
+    expected_ids = list(ISO_13485_2016_CLAUSES)
+    actual_ids = list(data)
+    if actual_ids != expected_ids:
+        missing = [cid for cid in expected_ids if cid not in data]
+        unknown = [cid for cid in actual_ids if cid not in ISO_13485_2016_CLAUSES]
+        if missing:
+            problems.append(f"missing clauses {missing}")
+        if unknown:
+            problems.append(f"clause ids that are not ISO 13485:2016 clauses {unknown}")
+        if not missing and not unknown:
+            idx = next(i for i, (a, b) in enumerate(zip(actual_ids, expected_ids)) if a != b)
+            problems.append(
+                f"clause order differs from the standard at position {idx}: "
+                f"{actual_ids[idx]!r} (expected {expected_ids[idx]!r})"
+            )
+    for cid, entry in data.items():
+        if not isinstance(entry, dict):
+            problems.append(f"{cid}: entry is not a dict")
+            continue
+        empty = [key for key in _CHECKLIST_REQUIRED_KEYS if not entry.get(key)]
+        if empty:
+            problems.append(f"{cid}: missing or empty {empty}")
+            continue
+        for group in _CHECKLIST_LANG_GROUPS:
+            lengths = [len(entry[key]) for key in group]
+            if len(set(lengths)) > 1:
+                problems.append(f"{cid}: {'/'.join(group)} lengths differ {lengths}")
+    if problems:
+        more = f" (+{len(problems) - 20} more)" if len(problems) > 20 else ""
+        raise RuntimeError(
+            "ISO_13485_CHECKLIST does not follow ISO 13485:2016 numbering "
+            f"({CHECKLIST_NUMBERING_VERSION}): " + "; ".join(problems[:20]) + more
+        )
+
+
+validate_checklist_numbering()
+
 
 # ============================================================
 # Supported Standards Registry
@@ -4380,6 +4264,9 @@ class WithinClauseDelta:
     audit_impact: str           # "critical" | "major" | "minor"
     expected_evidence: list[str]
     confidence: float           # 0.0-1.0
+    # Provenance written by the 2026-12 renumbering migration (e.g. legacy_iso_clause);
+    # kept on load and written back on save. Empty for code-built deltas.
+    provenance: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4406,6 +4293,9 @@ class ClauseMapping:
     semantic_note: str = ""  # Interpretation: what this clause means in practice
     within_clause_deltas: list["WithinClauseDelta"] = field(default_factory=list)
     # Populated when status == EXCEEDS: specific ways this country is stricter than ISO 13485
+    # Provenance written by the 2026-12 renumbering migration (legacy_iso_clause,
+    # merged_from, added_by_renumbering); kept on load and written back on save.
+    provenance: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4439,6 +4329,9 @@ class UniqueRequirement:
     semantic_note: str = ""  # Interpretation: what this means in practice, and how it differs across countries
     is_within_clause_delta: bool = False  # True if this is a within-clause delta (TYPE 2), False if fully outside ISO 13485 (TYPE 1)
     within_clause_delta_vs_iso: str = ""  # Brief statement: "ISO says X, this country says Y"
+    # Provenance written by the 2026-12 renumbering migration (legacy_related_iso_clauses);
+    # kept on load and written back on save.
+    provenance: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -4749,7 +4642,7 @@ def _build_qmsr_profile() -> RegulationProfile:
                 "此要求比 ISO 13485 條款 4.2.5 更為明確，ISO 僅要求記錄應保持"
                 "清晰、易於識別及可檢索。"
             ),
-            related_iso_clauses=["4.2.4", "4.2.5"],
+            related_iso_clauses=["4.2.5"],
             audit_impact="major",
             audit_question_en=(
                 "Do quality records include the signature of the person performing "
@@ -4765,13 +4658,13 @@ def _build_qmsr_profile() -> RegulationProfile:
             rationale_en=(
                 "§820.35(a) explicitly requires signature + date on records. "
                 "ISO 13485 Clause 4.2.5 requires records be identifiable but does not "
-                "explicitly mandate signature + date format. Classified under 4.2.4/4.2.5 "
-                "because both address record control."
+                "explicitly mandate signature + date format. Classified under 4.2.5 "
+                "because it addresses record control."
             ),
             rationale_zh=(
                 "§820.35(a) 明確要求記錄須有簽名與日期。"
                 "ISO 13485 條款 4.2.5 要求記錄可識別，但未明確規定簽名+日期格式。"
-                "歸類於 4.2.4/4.2.5 因兩者皆涉及記錄管制。"
+                "歸類於 4.2.5 因其涉及記錄管制。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.95,
@@ -4804,7 +4697,7 @@ def _build_qmsr_profile() -> RegulationProfile:
                 "客訴與服務記錄必須包含唯一裝置識別碼（UDI）或通用產品代碼（UPC）、"
                 "事件日期，以及 ISO 13485 未以相同格式要求之特定資料點。"
             ),
-            related_iso_clauses=["4.2.4", "4.2.5", "8.2.2", "7.5.9.2"],
+            related_iso_clauses=["4.2.5", "8.2.2", "7.5.8"],
             audit_impact="critical",
             audit_question_en=(
                 "Do complaint and servicing records include the UDI/UPC, date of event, "
@@ -4822,13 +4715,13 @@ def _build_qmsr_profile() -> RegulationProfile:
             rationale_en=(
                 "§820.35(b) requires specific data fields in complaint/servicing records "
                 "that are not in ISO 13485. UDI is an FDA-specific identifier system. "
-                "Related to 8.2.2 (complaint handling), 4.2.4/4.2.5 (records), "
-                "and 7.5.9.2 (UDI traceability)."
+                "Related to 8.2.2 (complaint handling), 4.2.5 (records), "
+                "and 7.5.8 (identification incl. UDI)."
             ),
             rationale_zh=(
                 "§820.35(b) 要求客訴/服務記錄中的特定資料欄位，ISO 13485 無此要求。"
                 "UDI 是 FDA 特有的識別系統。相關條款：8.2.2（客訴處理）、"
-                "4.2.4/4.2.5（記錄）及 7.5.9.2（UDI 追溯性）。"
+                "4.2.5（記錄）及 7.5.8（識別，含 UDI）。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.95,
@@ -4918,14 +4811,14 @@ def _build_qmsr_profile() -> RegulationProfile:
                 "Manufacturers of devices intended to be used in supporting or sustaining "
                 "life must maintain distribution records with specific traceability data "
                 "(name/address of consignee, quantity, date shipped, control numbers). "
-                "This exceeds ISO 13485 Clause 7.5.9 general traceability."
+                "This exceeds ISO 13485 Clause 7.5.9.1 general traceability."
             ),
             requirement_zh=(
                 "維生或生命支持裝置之製造商必須維持特定的配銷追溯紀錄"
                 "（受貨人名稱/地址、數量、出貨日期、管制編號）。"
-                "此要求超越 ISO 13485 條款 7.5.9 的一般追溯性要求。"
+                "此要求超越 ISO 13485 條款 7.5.9.1 的一般追溯性要求。"
             ),
-            related_iso_clauses=["7.5.9", "7.5.9.1", "7.5.9.2"],
+            related_iso_clauses=["7.5.9.1", "7.5.9.2"],
             audit_impact="critical",
             audit_question_en=(
                 "For life-sustaining/supporting devices, are distribution records maintained "
@@ -4941,14 +4834,14 @@ def _build_qmsr_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "§820.65 is a legacy FDA requirement for heightened traceability of "
-                "life-critical devices. ISO 13485 7.5.9 requires traceability but does not "
+                "life-critical devices. ISO 13485 7.5.9.1 requires traceability but does not "
                 "mandate this specific level of distribution detail. Classified under "
-                "7.5.9/7.5.9.1/7.5.9.2 as all address traceability."
+                "7.5.9.1/7.5.9.2 as both address traceability."
             ),
             rationale_zh=(
                 "§820.65 是 FDA 對維生裝置的加強追溯性要求。"
-                "ISO 13485 7.5.9 要求追溯性但未規定此等級之配銷細節。"
-                "歸類於 7.5.9/7.5.9.1/7.5.9.2 因均涉及追溯性。"
+                "ISO 13485 7.5.9.1 要求追溯性但未規定此等級之配銷細節。"
+                "歸類於 7.5.9.1/7.5.9.2 因均涉及追溯性。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.95,
@@ -4964,7 +4857,7 @@ def _build_qmsr_profile() -> RegulationProfile:
             english_translation="",
             semantic_note=(
                 "FDA §820.65 creates a HEIGHTENED traceability tier specifically for life-sustaining/supporting "
-                "devices, requiring distribution records with consignee details. ISO 13485 7.5.9 requires "
+                "devices, requiring distribution records with consignee details. ISO 13485 7.5.9.1 requires "
                 "traceability but does not differentiate by device risk level. "
                 "EU MDR has its own UDI-based traceability system (Art 25/27) but applies to ALL devices, "
                 "not just life-sustaining ones — however, Class III and implantable devices have "
@@ -4990,7 +4883,7 @@ def _build_qmsr_profile() -> RegulationProfile:
                 "原 QSR §820.180(c) 對管理審查記錄的豁免已被移除。"
                 "ISO 13485 未涉及法規主管機關稽查權限。"
             ),
-            related_iso_clauses=["5.6.1", "8.2.4", "4.2.4"],
+            related_iso_clauses=["5.6.1", "8.2.4", "4.2.5"],
             audit_impact="major",
             audit_question_en=(
                 "Are management review and internal audit records maintained in a manner "
@@ -5007,11 +4900,11 @@ def _build_qmsr_profile() -> RegulationProfile:
             rationale_en=(
                 "QMSR removed the §820.180(c) exemption. Management reviews (5.6.1) "
                 "and internal audits (8.2.4) records must now be fully accessible. "
-                "Related to 4.2.4 (record control) for access/retention policies."
+                "Related to 4.2.5 (record control) for access/retention policies."
             ),
             rationale_zh=(
                 "QMSR 移除了 §820.180(c) 豁免。管理審查（5.6.1）與內部稽核（8.2.4）"
-                "記錄現在必須完全可供存取。相關條款 4.2.4（記錄管制）涉及存取/保存政策。"
+                "記錄現在必須完全可供存取。相關條款 4.2.5（記錄管制）涉及存取/保存政策。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.90,
@@ -5073,6 +4966,8 @@ def _build_eu_mdr_profile() -> RegulationProfile:
     iso_mapped: dict[str, ClauseMapping] = {}
 
     # Clauses where EU MDR fully aligns with ISO 13485 via Article 10(9)
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     full_clauses = {
         "4.1": (
             "Annex IX Sec 2.2 / Art 10(9)",
@@ -5089,12 +4984,12 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             "Quality manual requirements aligned.",
             "品質手冊要求對齊。",
         ),
-        "4.2.3": (
+        "4.2.4": (
             "Annex IX Sec 2.2",
             "Document control requirements aligned.",
             "文件管制要求對齊。",
         ),
-        "4.2.4": (
+        "4.2.5": (
             "Annex IX Sec 2.2",
             "Record control requirements aligned.",
             "記錄管制要求對齊。",
@@ -5201,9 +5096,8 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             "Sterilization process validation aligned.",
             "滅菌過程確認對齊。",
         ),
-        "7.5.8": ("Art 10(9)(f)", "Identification aligned.", "識別對齊。"),
-        "7.5.9": ("Art 10(9)(f)", "Traceability aligned.", "追溯性對齊。"),
-        "7.5.9.1": (
+        "7.5.9.1": ("Art 10(9)(f)", "Traceability aligned.", "追溯性對齊。"),
+        "7.5.9.2": (
             "Art 10(9)(f)",
             "Implant traceability aligned.",
             "植入物追溯性對齊。",
@@ -5220,31 +5114,30 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             "General measurement and improvement aligned.",
             "一般量測與改善對齊。",
         ),
-        "8.2.4": ("Art 10(9)(k)", "Internal audit aligned.", "內部稽核對齊。"),
-        "8.2.4.1": ("Art 10(9)(k)", "Audit criteria aligned.", "稽核準則對齊。"),
-        "8.2.4.2": (
+        # 2026-12 renumbering: merged from legacy ids 8.2.4 + 8.2.4.1 + 8.2.4.2.
+        "8.2.4": (
             "Art 10(9)(k)",
-            "Audit corrective actions aligned.",
-            "稽核矯正措施對齊。",
+            "Internal audit aligned. Audit criteria aligned. Audit corrective actions aligned.",
+            "內部稽核對齊。稽核準則對齊。稽核矯正措施對齊。",
         ),
         "8.2.5": ("Art 10(9)(k)", "Process monitoring aligned.", "過程監督對齊。"),
         "8.2.6": ("Art 10(9)(k)", "Product monitoring aligned.", "產品監督對齊。"),
-        "8.3": (
+        "8.3.1": (
             "Art 10(9)(j)",
             "Nonconforming product control aligned.",
             "不合格品管制對齊。",
         ),
-        "8.3.1": (
-            "Art 10(9)(j)",
-            "Pre-delivery nonconformance aligned.",
-            "交付前不合格對齊。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 8.3.1 + 8.3.3.
         "8.3.2": (
+            "Art 10(9)(j)",
+            "Pre-delivery nonconformance aligned. Concession control aligned.",
+            "交付前不合格對齊。讓步管制對齊。",
+        ),
+        "8.3.3": (
             "Art 10(9)(j)",
             "Post-delivery nonconformance aligned.",
             "交付後不合格對齊。",
         ),
-        "8.3.3": ("Art 10(9)(j)", "Concession control aligned.", "讓步管制對齊。"),
         "8.3.4": ("Art 10(9)(j)", "Rework control aligned.", "返工管制對齊。"),
         "8.4": ("Art 10(9)(k)", "Data analysis aligned.", "數據分析對齊。"),
         "8.5.1": ("Art 10(9)(k)", "Improvement aligned.", "改善對齊。"),
@@ -5272,66 +5165,70 @@ def _build_eu_mdr_profile() -> RegulationProfile:
         )
 
     # Clauses where EU MDR EXCEEDS ISO 13485
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     exceeds_clauses = {
-        "4.2.5": (
+        "4.2.3": (
             "Annex II/III",
             MappingStatus.EXCEEDS,
             "EU MDR requires Technical Documentation per Annex II/III format which is more structured than ISO 13485 device file.",
             "EU MDR 要求按附錄 II/III 格式的技術文件，比 ISO 13485 的器材檔案更結構化。",
         ),
-        "7.3.1": (
+        "7.3.2": (
             "Art 10(9)(f) / Annex IX Sec 2.2(c)",
             MappingStatus.EXCEEDS,
             "Design planning must integrate clinical evaluation strategy and GSPR compliance demonstration.",
             "設計規劃必須整合臨床評估策略和GSPR合規展示。",
         ),
-        "7.3.2": (
+        "7.3.3": (
             "Art 10(9)(d) / Annex I",
             MappingStatus.EXCEEDS,
             "Design input must include GSPR (General Safety & Performance Requirements, Annex I) and risk management per Annex I Sec 3.",
             "設計輸入必須包含GSPR（一般安全與性能要求，附錄I）及按附錄I第3節之風險管理。",
         ),
-        "7.3.3": (
+        "7.3.4": (
             "Art 10(9)(f) / Annex II",
             MappingStatus.EXCEEDS,
             "Design output must demonstrate GSPR compliance via Technical Documentation (Annex II).",
             "設計輸出必須透過技術文件（附錄II）展示GSPR合規。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "Art 10(9)(f)",
             MappingStatus.EXCEEDS,
             "Design review must include clinical evidence review and GSPR gap assessment.",
             "設計審查必須包含臨床證據審查和GSPR差距評估。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "Art 10(9)(f)",
             MappingStatus.EXCEEDS,
             "Design verification must include biocompatibility, electrical safety per applicable standards.",
             "設計驗證必須包含生物相容性、電氣安全等適用標準。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "Art 10(9)(e) / Annex XIV",
             MappingStatus.EXCEEDS,
             "Design validation must include clinical evaluation per Annex XIV with PMCF plan. Goes far beyond ISO 13485 clinical requirement.",
             "設計確認必須包含按附錄XIV之臨床評估及PMCF計畫。遠超ISO 13485的臨床要求。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "Art 10(9)(e) / Annex XIV",
             MappingStatus.EXCEEDS,
             "Design transfer must integrate clinical evaluation lifecycle and PMCF considerations.",
             "設計轉移必須整合臨床評估生命週期及PMCF考量。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "Art 10(9)(f)",
             MappingStatus.EXCEEDS,
             "Design changes must assess impact on GSPR compliance and clinical evaluation.",
             "設計變更必須評估對GSPR合規及臨床評估之影響。",
         ),
-        "7.5.9.2": (
-            "Art 27",
+        # 2026-12 renumbering: ISO 13485:2016 7.5.8 covers identification incl. UDI. Merges the
+        # former full_clauses "7.5.8" (identification) and exceeds "7.5.9.2" (UDI) entries.
+        "7.5.8": (
+            "Art 10(9)(f) / Art 27",
             MappingStatus.EXCEEDS,
-            "UDI assignment must comply with EU UDI rules and EUDAMED registration.",
-            "UDI指派必須符合歐盟UDI規則及EUDAMED註冊。",
+            "Identification aligned. UDI assignment must comply with EU UDI rules and EUDAMED registration.",
+            "識別對齊。UDI指派必須符合歐盟UDI規則及EUDAMED註冊。",
         ),
         "8.2.1": (
             "Art 10(9)(h) / Art 83-86",
@@ -5539,7 +5436,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "包含 PMCF 計畫和 PMCF 評估報告。這是結構化的持續過程，"
                 "而非一次性的設計確認活動。第III類和植入式器材有最嚴格的要求。"
             ),
-            related_iso_clauses=["7.3.6", "7.3.7", "8.2.1"],
+            related_iso_clauses=["7.3.7", "8.2.1"],
             audit_impact="critical",
             audit_question_en=(
                 "Does the organization maintain a clinical evaluation report with ongoing PMCF "
@@ -5557,13 +5454,13 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "Clinical evaluation (Annex XIV) is an EU MDR-specific lifecycle requirement. "
-                "ISO 13485 mentions clinical evaluation in 7.3.6/7.3.7 for design validation, "
+                "ISO 13485 mentions clinical evaluation in 7.3.7 for design validation, "
                 "but does not require the continuous PMCF lifecycle approach. "
                 "Also relates to 8.2.1 (feedback) as PMCF feeds back to product improvement."
             ),
             rationale_zh=(
                 "臨床評估（附錄XIV）是 EU MDR 特有的生命週期要求。"
-                "ISO 13485 在 7.3.6/7.3.7 提及設計確認的臨床評估，"
+                "ISO 13485 在 7.3.7 提及設計確認的臨床評估，"
                 "但不要求持續的 PMCF 生命週期方法。"
                 "也與 8.2.1（回饋）相關，因 PMCF 回饋至產品改善。"
             ),
@@ -5585,7 +5482,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "US FDA: 510(k) requires clinical data at submission but has no continuous CER requirement. "
                 "PMA devices have annual reports but not a structured CER/PMCF framework. "
                 "Taiwan TFDA: requires clinical data for 查驗登記 but no structured PMCF lifecycle. "
-                "ISO 13485 7.3.6/7.3.7: mentions design validation including clinical evaluation but "
+                "ISO 13485 7.3.7: mentions design validation including clinical evaluation but "
                 "does not mandate the ongoing lifecycle approach. "
                 "Cross-country: EU is the strictest with continuous lifecycle clinical evaluation."
             ),
@@ -5671,7 +5568,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "UDI-DI 和 UDI-PI 必須標示在器材標籤及所有上層包裝上。"
                 "EUDAMED 註冊包含器材、經濟操作者、證書及臨床調查資料。"
             ),
-            related_iso_clauses=["7.5.8", "7.5.9", "7.5.9.2"],
+            related_iso_clauses=["7.5.8", "7.5.9.1"],
             audit_impact="critical",
             audit_question_en=(
                 "Has UDI been assigned to all devices and registered in EUDAMED "
@@ -5687,14 +5584,14 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "EU UDI/EUDAMED (Art 27) has no direct equivalent in ISO 13485. "
-                "Clause 7.5.9.2 mentions UDI but only generically. EU MDR requires "
+                "Clause 7.5.8 mentions UDI but only generically. EU MDR requires "
                 "specific EU-format UDI and EUDAMED database registration. "
-                "Related to 7.5.8 (identification) and 7.5.9 (traceability)."
+                "Related to 7.5.8 (identification) and 7.5.9.1 (traceability)."
             ),
             rationale_zh=(
                 "歐盟 UDI/EUDAMED（第27條）在 ISO 13485 中無直接對應。"
-                "條款 7.5.9.2 提及 UDI 但僅為一般性。EU MDR 要求特定的歐盟格式 "
-                "UDI 和 EUDAMED 資料庫註冊。相關條款：7.5.8（識別）和 7.5.9（追溯性）。"
+                "條款 7.5.8 提及 UDI 但僅為一般性。EU MDR 要求特定的歐盟格式 "
+                "UDI 和 EUDAMED 資料庫註冊。相關條款：7.5.8（識別）和 7.5.9.1（追溯性）。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.90,
@@ -5712,7 +5609,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "US FDA: has its own UDI system (GUDID) under 21 CFR 830, operational since 2013. "
                 "FDA UDI uses the same issuing agencies (GS1, HIBCC, ICCBBA) but registers in GUDID, not EUDAMED. "
                 "Taiwan TFDA: uses its own 許可證字號 (license number) system, not UDI. "
-                "ISO 13485 7.5.9.2: mentions UDI but only as 'where applicable' and does not mandate "
+                "ISO 13485 7.5.8: mentions UDI but only as 'where applicable' and does not mandate "
                 "a specific UDI system or database. "
                 "Cross-country: US and EU both require UDI but in separate databases (GUDID vs EUDAMED); "
                 "Taiwan has no UDI system."
@@ -5794,7 +5691,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "對於第III類器材和植入式器材（縫合線、釘等除外），"
                 "製造商必須準備 SSCP 文件，經公告機構驗證後上傳至 EUDAMED。"
             ),
-            related_iso_clauses=["4.2.5", "7.3.6"],
+            related_iso_clauses=["4.2.3", "7.3.7"],
             audit_impact="critical",
             audit_question_en=(
                 "For Class III/implantable devices, has an SSCP been prepared, "
@@ -5811,13 +5708,13 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "SSCP (Article 32) is entirely new in EU MDR with no equivalent in ISO 13485. "
-                "Closest to 4.2.5 (medical device file) as SSCP is part of technical documentation, "
-                "and 7.3.6 (design validation) as it references clinical performance data."
+                "Closest to 4.2.3 (medical device file) as SSCP is part of technical documentation, "
+                "and 7.3.7 (design validation) as it references clinical performance data."
             ),
             rationale_zh=(
                 "SSCP（第32條）是 EU MDR 全新的要求，ISO 13485 中無對應。"
-                "最接近 4.2.5（醫療器材檔案）因 SSCP 是技術文件的一部分，"
-                "及 7.3.6（設計確認）因引用臨床性能資料。"
+                "最接近 4.2.3（醫療器材檔案）因 SSCP 是技術文件的一部分，"
+                "及 7.3.7（設計確認）因引用臨床性能資料。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.90,
@@ -5834,7 +5731,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "in any other jurisdiction. It must be validated by the Notified Body and uploaded to EUDAMED. "
                 "US FDA: no equivalent public-facing clinical performance summary document. "
                 "Taiwan TFDA: no equivalent requirement. "
-                "ISO 13485: no equivalent — the medical device file (4.2.5) is manufacturer-internal. "
+                "ISO 13485: no equivalent — the medical device file (4.2.3) is manufacturer-internal. "
                 "Cross-country: SSCP is entirely EU-specific, combining transparency (public access), "
                 "NB oversight (validation), and clinical evidence (safety+performance data) in one document."
             ),
@@ -5855,7 +5752,7 @@ def _build_eu_mdr_profile() -> RegulationProfile:
                 "必須使用風險管理方法將風險降低'至盡可能低'（比ALARP/ALARA更嚴格）。"
                 "GSPR 檢查表必須作為技術文件的一部分。"
             ),
-            related_iso_clauses=["7.1", "7.3.2", "7.3.3"],
+            related_iso_clauses=["7.1", "7.3.3", "7.3.4"],
             audit_impact="critical",
             audit_question_en=(
                 "Is there a GSPR checklist demonstrating compliance with all applicable "
@@ -5871,12 +5768,12 @@ def _build_eu_mdr_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "GSPR (Annex I) is the core safety framework of EU MDR with no ISO 13485 "
-                "equivalent. Closest to 7.1 (product realization planning), 7.3.2 (design input) "
-                "and 7.3.3 (design output) as GSPR defines what the device must achieve."
+                "equivalent. Closest to 7.1 (product realization planning), 7.3.3 (design input) "
+                "and 7.3.4 (design output) as GSPR defines what the device must achieve."
             ),
             rationale_zh=(
                 "GSPR（附錄I）是 EU MDR 的核心安全架構，ISO 13485 無對應。"
-                "最接近 7.1（產品實現規劃）、7.3.2（設計輸入）和 7.3.3（設計輸出），"
+                "最接近 7.1（產品實現規劃）、7.3.3（設計輸入）和 7.3.4（設計輸出），"
                 "因 GSPR 定義器材必須達到的目標。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
@@ -5940,6 +5837,8 @@ def _build_tfda_profile() -> RegulationProfile:
     iso_mapped: dict[str, ClauseMapping] = {}
 
     # Article-to-clause mapping (from TFDA regulation structure)
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     tfda_article_map = {
         "4.1": (
             "Art. 6",
@@ -5953,19 +5852,19 @@ def _build_tfda_profile() -> RegulationProfile:
         ),
         "4.2.2": ("Art. 9", "Article 9 covers quality manual.", "第9條涵蓋品質手冊。"),
         "4.2.3": (
+            "Art. 8",
+            "Article 8 covers medical device file.",
+            "第8條涵蓋醫療器材檔案。",
+        ),
+        "4.2.4": (
             "Art. 10",
             "Article 10 covers document control.",
             "第10條涵蓋文件管制。",
         ),
-        "4.2.4": (
+        "4.2.5": (
             "Art. 11",
             "Article 11 covers record control.",
             "第11條涵蓋記錄管制。",
-        ),
-        "4.2.5": (
-            "Art. 8",
-            "Article 8 covers medical device file.",
-            "第8條涵蓋醫療器材檔案。",
         ),
         "5.1": (
             "Art. 12",
@@ -6055,47 +5954,47 @@ def _build_tfda_profile() -> RegulationProfile:
             "第29條涵蓋產品要求審查。",
         ),
         "7.2.3": ("Art. 30", "Article 30 covers communication.", "第30條涵蓋溝通。"),
-        "7.3.1": (
+        "7.3.2": (
             "Art. 34",
             "Article 34 covers design planning.",
             "第34條涵蓋設計規劃。",
         ),
-        "7.3.2": ("Art. 35", "Article 35 covers design input.", "第35條涵蓋設計輸入。"),
-        "7.3.3": (
+        "7.3.3": ("Art. 35", "Article 35 covers design input.", "第35條涵蓋設計輸入。"),
+        "7.3.4": (
             "Art. 36",
             "Article 36 covers design output.",
             "第36條涵蓋設計輸出。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "Art. 37",
             "Article 37 covers design review.",
             "第37條涵蓋設計審查。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "Art. 38",
             "Article 38 covers design verification.",
             "第38條涵蓋設計驗證。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "Art. 39",
             "Article 39 covers design validation.",
             "第39條涵蓋設計確認。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "Art. 40",
             "Article 40 covers design transfer.",
             "第40條涵蓋設計轉移。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "Art. 41",
             "Article 41 covers design change control.",
             "第41條涵蓋設計變更管制。",
         ),
-        "7.3.9": ("Art. 42", "Article 42 covers design files.", "第42條涵蓋設計檔案。"),
+        # 2026-12 renumbering: merged from legacy ids 7.3.9 + 7.3.10.
         "7.3.10": (
-            "Art. 43",
-            "Article 43 covers design documentation.",
-            "第43條涵蓋設計文件。",
+            "Art. 42 / Art. 43",
+            "Article 42 covers design files. Article 43 covers design documentation.",
+            "第42條涵蓋設計檔案。第43條涵蓋設計文件。",
         ),
         "7.4.1": (
             "Art. 44",
@@ -6139,14 +6038,18 @@ def _build_tfda_profile() -> RegulationProfile:
             "Article 57 covers sterilization validation.",
             "第57條涵蓋滅菌確認。",
         ),
-        "7.5.8": ("Art. 58", "Article 58 covers identification.", "第58條涵蓋識別。"),
-        "7.5.9": ("Art. 59", "Article 59 covers traceability.", "第59條涵蓋追溯性。"),
-        "7.5.9.1": (
+        # 2026-12 renumbering: merged from legacy ids 7.5.8 + 7.5.9.2.
+        "7.5.8": (
+            "Art. 58 / Art. 61",
+            "Article 58 covers identification. Article 61 covers UDI.",
+            "第58條涵蓋識別。第61條涵蓋UDI。",
+        ),
+        "7.5.9.1": ("Art. 59", "Article 59 covers traceability.", "第59條涵蓋追溯性。"),
+        "7.5.9.2": (
             "Art. 60",
             "Article 60 covers implant traceability.",
             "第60條涵蓋植入物追溯性。",
         ),
-        "7.5.9.2": ("Art. 61", "Article 61 covers UDI.", "第61條涵蓋UDI。"),
         "7.5.10": (
             "Art. 47",
             "Article 47 covers customer property.",
@@ -6178,20 +6081,11 @@ def _build_tfda_profile() -> RegulationProfile:
             "Article 66 covers regulatory reporting.",
             "第66條涵蓋法規通報。",
         ),
+        # 2026-12 renumbering: merged from legacy ids 8.2.4 + 8.2.4.1 + 8.2.4.2.
         "8.2.4": (
-            "Art. 67",
-            "Article 67 covers internal audit.",
-            "第67條涵蓋內部稽核。",
-        ),
-        "8.2.4.1": (
-            "Art. 67",
-            "Article 67 includes audit criteria.",
-            "第67條包含稽核準則。",
-        ),
-        "8.2.4.2": (
-            "Art. 68",
-            "Article 68 covers audit corrective actions.",
-            "第68條涵蓋稽核矯正措施。",
+            "Art. 67 / Art. 68",
+            "Article 67 covers internal audit. Article 67 includes audit criteria. Article 68 covers audit corrective actions.",
+            "第67條涵蓋內部稽核。第67條包含稽核準則。第68條涵蓋稽核矯正措施。",
         ),
         "8.2.5": (
             "Art. 69",
@@ -6203,22 +6097,22 @@ def _build_tfda_profile() -> RegulationProfile:
             "Articles 70-71 cover product monitoring.",
             "第70-71條涵蓋產品監督。",
         ),
-        "8.3": (
+        "8.3.1": (
             "Art. 72",
             "Article 72 covers nonconforming product.",
             "第72條涵蓋不合格品。",
         ),
-        "8.3.1": (
-            "Art. 73",
-            "Article 73 covers pre-delivery nonconformance.",
-            "第73條涵蓋交付前不合格。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 8.3.1 + 8.3.3.
         "8.3.2": (
+            "Art. 73 / Art. 75",
+            "Article 73 covers pre-delivery nonconformance. Article 75 covers concessions.",
+            "第73條涵蓋交付前不合格。第75條涵蓋讓步。",
+        ),
+        "8.3.3": (
             "Art. 74",
             "Article 74 covers post-delivery nonconformance.",
             "第74條涵蓋交付後不合格。",
         ),
-        "8.3.3": ("Art. 75", "Article 75 covers concessions.", "第75條涵蓋讓步。"),
         "8.3.4": ("Art. 76", "Article 76 covers rework.", "第76條涵蓋返工。"),
         "8.4": ("Art. 77", "Article 77 covers data analysis.", "第77條涵蓋數據分析。"),
         "8.5.1": ("Art. 78", "Article 78 covers improvement.", "第78條涵蓋改善。"),
@@ -6295,16 +6189,16 @@ def _build_tfda_profile() -> RegulationProfile:
             confidence=0.95,
         ),
     ]
-    iso_mapped["4.2.4"].within_clause_deltas = [
+    iso_mapped["4.2.5"].within_clause_deltas = [
         WithinClauseDelta(
             delta_id="TFDA-WITHIN-4.2.4-001",
-            iso_clause="4.2.4",
+            iso_clause="4.2.5",
             title_en="Record Retention — 3-Year Minimum Floor",
             title_zh="記錄保存 — 最少3年底限",
             title_ja="記録保持 — 最低3年のフロア",
-            iso_baseline_en="ISO 13485 Cl. 4.2.4 requires record retention for at least the lifetime of the device, or minimum 2 years from product release.",
-            iso_baseline_zh="ISO 13485 條款 4.2.4 要求記錄保存至少為器材壽命期間，或產品放行後至少2年。",
-            iso_baseline_ja="ISO 13485 Cl. 4.2.4 は記録保持を少なくとも機器の寿命または製品リリース後最低2年を要求。",
+            iso_baseline_en="ISO 13485 Cl. 4.2.5 requires record retention for at least the lifetime of the device, or minimum 2 years from product release.",
+            iso_baseline_zh="ISO 13485 條款 4.2.5 要求記錄保存至少為器材壽命期間，或產品放行後至少2年。",
+            iso_baseline_ja="ISO 13485 Cl. 4.2.5 は記録保持を少なくとも機器の寿命または製品リリース後最低2年を要求。",
             country_specific_en=(
                 "TFDA QMS Regulations Art. 11: Quality records must be retained for at least the lifetime "
                 "of the medical device, but not less than 3 years from the date the product was released. "
@@ -6699,6 +6593,8 @@ def _build_hc_profile() -> RegulationProfile:
 
     # HC CMDR — QMS compliance is exclusively via MDSAP since Jan 2019
     # (CMDCAS retired). ISO 13485 certification is mandatory for Class II-IV devices.
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     hc_clause_map = {
         "4.1": (
             "CMDR s.32(1)",
@@ -6717,18 +6613,18 @@ def _build_hc_profile() -> RegulationProfile:
         ),
         "4.2.3": (
             "CMDR s.32(2)",
+            "Medical device file requirements adopted via ISO 13485.",
+            "醫療器材檔案要求通過ISO 13485採用。",
+        ),
+        "4.2.4": (
+            "CMDR s.32(2)",
             "Document control adopted via ISO 13485.",
             "文件管制通過ISO 13485採用。",
         ),
-        "4.2.4": (
+        "4.2.5": (
             "CMDR s.32(2) / s.56",
             "Record control adopted via ISO 13485. CMDR s.56 adds distribution record requirements.",
             "記錄管制通過ISO 13485採用。CMDR s.56增加配銷記錄要求。",
-        ),
-        "4.2.5": (
-            "CMDR s.32(2)",
-            "Medical device file requirements adopted via ISO 13485.",
-            "醫療器材檔案要求通過ISO 13485採用。",
         ),
         "5.1": (
             "CMDR s.32(2)",
@@ -6830,55 +6726,51 @@ def _build_hc_profile() -> RegulationProfile:
             "Communication adopted via ISO 13485. CMDR s.57-58 add mandatory problem reporting to HC.",
             "溝通通過ISO 13485採用。CMDR s.57-58增加向HC強制性問題通報。",
         ),
-        "7.3.1": (
+        "7.3.2": (
             "CMDR s.32(2)",
             "Design planning adopted via ISO 13485.",
             "設計規劃通過ISO 13485採用。",
         ),
-        "7.3.2": (
+        "7.3.3": (
             "CMDR s.32(2)",
             "Design input adopted via ISO 13485.",
             "設計輸入通過ISO 13485採用。",
         ),
-        "7.3.3": (
+        "7.3.4": (
             "CMDR s.32(2)",
             "Design output adopted via ISO 13485.",
             "設計輸出通過ISO 13485採用。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "CMDR s.32(2)",
             "Design review adopted via ISO 13485.",
             "設計審查通過ISO 13485採用。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "CMDR s.32(2)",
             "Design verification adopted via ISO 13485.",
             "設計驗證通過ISO 13485採用。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "CMDR s.32(2)",
             "Design validation adopted via ISO 13485.",
             "設計確認通過ISO 13485採用。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "CMDR s.32(2)",
             "Design transfer adopted via ISO 13485.",
             "設計轉移通過ISO 13485採用。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "CMDR s.32(2)",
             "Design change control adopted via ISO 13485.",
             "設計變更管制通過ISO 13485採用。",
         ),
-        "7.3.9": (
-            "CMDR s.32(2)",
-            "Design files adopted via ISO 13485.",
-            "設計檔案通過ISO 13485採用。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 7.3.9 + 7.3.10.
         "7.3.10": (
             "CMDR s.32(2)",
-            "Design documentation adopted via ISO 13485.",
-            "設計文件通過ISO 13485採用。",
+            "Design files adopted via ISO 13485. Design documentation adopted via ISO 13485.",
+            "設計檔案通過ISO 13485採用。設計文件通過ISO 13485採用。",
         ),
         "7.4.1": (
             "CMDR s.32(2)",
@@ -6910,7 +6802,7 @@ def _build_hc_profile() -> RegulationProfile:
             "Identification adopted via ISO 13485.",
             "識別通過ISO 13485採用。",
         ),
-        "7.5.9": (
+        "7.5.9.1": (
             "CMDR s.32(2) / s.56",
             "Traceability adopted via ISO 13485. CMDR s.56 adds distribution record requirements.",
             "追溯性通過ISO 13485採用。CMDR s.56增加配銷記錄要求。",
@@ -6960,7 +6852,7 @@ def _build_hc_profile() -> RegulationProfile:
             "Product monitoring adopted via ISO 13485.",
             "產品監督通過ISO 13485採用。",
         ),
-        "8.3": (
+        "8.3.1": (
             "CMDR s.32(2)",
             "Nonconforming product adopted via ISO 13485.",
             "不合格品通過ISO 13485採用。",
@@ -7044,16 +6936,16 @@ def _build_hc_profile() -> RegulationProfile:
             confidence=0.95,
         ),
     ]
-    iso_mapped["4.2.4"].within_clause_deltas = [
+    iso_mapped["4.2.5"].within_clause_deltas = [
         WithinClauseDelta(
             delta_id="HC-WITHIN-4.2.4-001",
-            iso_clause="4.2.4",
+            iso_clause="4.2.5",
             title_en="Record Retention — 5 Years After Cessation of Production",
             title_zh="記錄保存 — 停產後至少5年",
             title_ja="記録保持 — 生産終了後5年",
-            iso_baseline_en="ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years from release.",
-            iso_baseline_zh="ISO 13485 條款 4.2.4 要求記錄保存至器材壽命期間，最少產品放行後2年。",
-            iso_baseline_ja="ISO 13485 Cl. 4.2.4 は記録保持を少なくとも機器寿命または製品リリース後2年を要求。",
+            iso_baseline_en="ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years from release.",
+            iso_baseline_zh="ISO 13485 條款 4.2.5 要求記錄保存至器材壽命期間，最少產品放行後2年。",
+            iso_baseline_ja="ISO 13485 Cl. 4.2.5 は記録保持を少なくとも機器寿命または製品リリース後2年を要求。",
             country_specific_en=(
                 "CMDR SOR/98-282 s.52: Records required for compliance with the Regulations must be "
                 "maintained for at least 5 years after the date the manufacturer ceases to manufacture "
@@ -7160,7 +7052,7 @@ def _build_hc_profile() -> RegulationProfile:
                 "並維持配銷記錄以便在決定後24小時內有效召回。CMDR s.64-66定義"
                 "召回分類（I/II/III類）和公眾溝通要求。"
             ),
-            related_iso_clauses=["7.5.9", "8.2.3", "8.3.2"],
+            related_iso_clauses=["7.5.9.1", "8.2.3", "8.3.3"],
             audit_impact="critical",
             audit_question_en=(
                 "Is there a documented recall procedure enabling recalls within 24 hours, "
@@ -7177,13 +7069,13 @@ def _build_hc_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "CMDR mandates recall capabilities with specific timing. "
-                "ISO 13485 8.3.2 covers post-delivery nonconformance but not recall specifics. "
-                "Related to 7.5.9 (traceability) for distribution records."
+                "ISO 13485 8.3.3 covers post-delivery nonconformance but not recall specifics. "
+                "Related to 7.5.9.1 (traceability) for distribution records."
             ),
             rationale_zh=(
                 "CMDR要求具備特定時限的召回能力。"
-                "ISO 13485 8.3.2涵蓋交付後不合格但無召回細節。"
-                "相關條款7.5.9（追溯性）涉及配銷記錄。"
+                "ISO 13485 8.3.3涵蓋交付後不合格但無召回細節。"
+                "相關條款7.5.9.1（追溯性）涉及配銷記錄。"
             ),
             method=MappingMethod.OFFICIAL_CROSSREF,
             confidence=0.90,
@@ -7361,6 +7253,8 @@ def _build_pmda_profile() -> RegulationProfile:
     iso_mapped: dict[str, ClauseMapping] = {}
 
     # PMDA QMS Ordinance mirrors ISO 13485 structure closely
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     pmda_clause_map = {
         "4.1": (
             "QMS省令 §5",
@@ -7378,19 +7272,19 @@ def _build_pmda_profile() -> RegulationProfile:
             "第7條涵蓋品質手冊。",
         ),
         "4.2.3": (
+            "QMS省令 §10",
+            "Article 10 covers medical device file.",
+            "第10條涵蓋醫療器材檔案。",
+        ),
+        "4.2.4": (
             "QMS省令 §8",
             "Article 8 covers document control.",
             "第8條涵蓋文件管制。",
         ),
-        "4.2.4": (
+        "4.2.5": (
             "QMS省令 §9",
             "Article 9 covers record control.",
             "第9條涵蓋記錄管制。",
-        ),
-        "4.2.5": (
-            "QMS省令 §10",
-            "Article 10 covers medical device file.",
-            "第10條涵蓋醫療器材檔案。",
         ),
         "5.1": (
             "QMS省令 §11",
@@ -7492,55 +7386,51 @@ def _build_pmda_profile() -> RegulationProfile:
             "Article 29 covers communication.",
             "第29條涵蓋溝通。",
         ),
-        "7.3.1": (
+        "7.3.2": (
             "QMS省令 §30",
             "Article 30 covers design planning.",
             "第30條涵蓋設計規劃。",
         ),
-        "7.3.2": (
+        "7.3.3": (
             "QMS省令 §31",
             "Article 31 covers design input.",
             "第31條涵蓋設計輸入。",
         ),
-        "7.3.3": (
+        "7.3.4": (
             "QMS省令 §32",
             "Article 32 covers design output.",
             "第32條涵蓋設計輸出。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "QMS省令 §33",
             "Article 33 covers design review.",
             "第33條涵蓋設計審查。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "QMS省令 §34",
             "Article 34 covers design verification.",
             "第34條涵蓋設計驗證。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "QMS省令 §35",
             "Article 35 covers design validation.",
             "第35條涵蓋設計確認。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "QMS省令 §36",
             "Article 36 covers design transfer.",
             "第36條涵蓋設計轉移。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "QMS省令 §37",
             "Article 37 covers design change control.",
             "第37條涵蓋設計變更管制。",
         ),
-        "7.3.9": (
-            "QMS省令 §38",
-            "Article 38 covers design files.",
-            "第38條涵蓋設計檔案。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 7.3.9 + 7.3.10.
         "7.3.10": (
             "QMS省令 §38",
-            "Article 38 includes design documentation.",
-            "第38條包含設計文件。",
+            "Article 38 covers design files. Article 38 includes design documentation.",
+            "第38條涵蓋設計檔案。第38條包含設計文件。",
         ),
         "7.4.1": (
             "QMS省令 §39",
@@ -7572,7 +7462,7 @@ def _build_pmda_profile() -> RegulationProfile:
             "Article 48 covers identification.",
             "第48條涵蓋識別。",
         ),
-        "7.5.9": (
+        "7.5.9.1": (
             "QMS省令 §49",
             "Article 49 covers traceability.",
             "第49條涵蓋追溯性。",
@@ -7618,7 +7508,7 @@ def _build_pmda_profile() -> RegulationProfile:
             "Article 59 covers product monitoring.",
             "第59條涵蓋產品監督。",
         ),
-        "8.3": (
+        "8.3.1": (
             "QMS省令 §60",
             "Article 60 covers nonconforming product.",
             "第60條涵蓋不合格品。",
@@ -7701,16 +7591,16 @@ def _build_pmda_profile() -> RegulationProfile:
             confidence=0.95,
         ),
     ]
-    iso_mapped["4.2.4"].within_clause_deltas = [
+    iso_mapped["4.2.5"].within_clause_deltas = [
         WithinClauseDelta(
             delta_id="PMDA-WITHIN-4.2.4-001",
-            iso_clause="4.2.4",
+            iso_clause="4.2.5",
             title_en="Record Retention — 5 Years (General) / Device Lifetime",
             title_zh="記錄保存 — 一般5年 / 器材壽命",
             title_ja="記録保持 — 一般5年/機器の耐用年数",
-            iso_baseline_en="ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years.",
-            iso_baseline_zh="ISO 13485 條款 4.2.4 要求記錄保存至器材壽命期間，最少2年。",
-            iso_baseline_ja="ISO 13485 Cl. 4.2.4 は記録保持を少なくとも機器寿命または2年を要求。",
+            iso_baseline_en="ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years.",
+            iso_baseline_zh="ISO 13485 條款 4.2.5 要求記錄保存至器材壽命期間，最少2年。",
+            iso_baseline_ja="ISO 13485 Cl. 4.2.5 は記録保持を少なくとも機器寿命または2年を要求。",
             country_specific_en=(
                 "QMS省令 Art.9: Quality records must be retained for at least 5 years from the date of "
                 "creation (or the expected useful life of the device if longer). For implantable devices, "
@@ -7880,7 +7770,7 @@ def _build_pmda_profile() -> RegulationProfile:
                 "所有法規提交文件、標籤和使用說明書必須以日文提供。"
                 "PMDA稽查時提交的QMS文件必須有日文版或經認證的翻譯。"
             ),
-            related_iso_clauses=["4.2.3", "7.5.1", "7.5.8"],
+            related_iso_clauses=["4.2.4", "7.5.1", "7.5.8"],
             audit_impact="major",
             audit_question_en=(
                 "Are regulatory submissions, labels, and IFU available in Japanese? "
@@ -7896,12 +7786,12 @@ def _build_pmda_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "Japanese language requirement is a PMDA market access requirement. "
-                "ISO 13485 does not specify language. Closest to 4.2.3 (document control), "
+                "ISO 13485 does not specify language. Closest to 4.2.4 (document control), "
                 "7.5.1 (production control), 7.5.8 (identification)."
             ),
             rationale_zh=(
                 "日文要求是PMDA市場准入要求。ISO 13485未規定語言。"
-                "最接近4.2.3（文件管制）、7.5.1（生產管制）、7.5.8（識別）。"
+                "最接近4.2.4（文件管制）、7.5.1（生產管制）、7.5.8（識別）。"
             ),
             method=MappingMethod.SEMANTIC_EN,
             confidence=0.90,
@@ -7960,6 +7850,8 @@ def _build_anvisa_profile() -> RegulationProfile:
     iso_mapped: dict[str, ClauseMapping] = {}
 
     # ANVISA RDC 665:2022 is closely aligned with ISO 13485
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     anvisa_clause_map = {
         "4.1": (
             "RDC 665 Art.8",
@@ -7977,19 +7869,19 @@ def _build_anvisa_profile() -> RegulationProfile:
             "第10條涵蓋品質手冊。",
         ),
         "4.2.3": (
+            "RDC 665 Art.13",
+            "Article 13 covers medical device file.",
+            "第13條涵蓋醫療器材檔案。",
+        ),
+        "4.2.4": (
             "RDC 665 Art.11",
             "Article 11 covers document control.",
             "第11條涵蓋文件管制。",
         ),
-        "4.2.4": (
+        "4.2.5": (
             "RDC 665 Art.12",
             "Article 12 covers record control.",
             "第12條涵蓋記錄管制。",
-        ),
-        "4.2.5": (
-            "RDC 665 Art.13",
-            "Article 13 covers medical device file.",
-            "第13條涵蓋醫療器材檔案。",
         ),
         "5.1": (
             "RDC 665 Art.14",
@@ -8091,55 +7983,51 @@ def _build_anvisa_profile() -> RegulationProfile:
             "Article 31 covers communication.",
             "第31條涵蓋溝通。",
         ),
-        "7.3.1": (
+        "7.3.2": (
             "RDC 665 Art.32",
             "Article 32 covers design planning.",
             "第32條涵蓋設計規劃。",
         ),
-        "7.3.2": (
+        "7.3.3": (
             "RDC 665 Art.33",
             "Article 33 covers design input.",
             "第33條涵蓋設計輸入。",
         ),
-        "7.3.3": (
+        "7.3.4": (
             "RDC 665 Art.34",
             "Article 34 covers design output.",
             "第34條涵蓋設計輸出。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "RDC 665 Art.35",
             "Article 35 covers design review.",
             "第35條涵蓋設計審查。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "RDC 665 Art.36",
             "Article 36 covers design verification.",
             "第36條涵蓋設計驗證。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "RDC 665 Art.37",
             "Article 37 covers design validation.",
             "第37條涵蓋設計確認。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "RDC 665 Art.38",
             "Article 38 covers design transfer.",
             "第38條涵蓋設計轉移。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "RDC 665 Art.39",
             "Article 39 covers design change control.",
             "第39條涵蓋設計變更管制。",
         ),
-        "7.3.9": (
-            "RDC 665 Art.40",
-            "Article 40 covers design files.",
-            "第40條涵蓋設計檔案。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 7.3.9 + 7.3.10.
         "7.3.10": (
             "RDC 665 Art.40",
-            "Article 40 includes design documentation.",
-            "第40條包含設計文件。",
+            "Article 40 covers design files. Article 40 includes design documentation.",
+            "第40條涵蓋設計檔案。第40條包含設計文件。",
         ),
         "7.4.1": (
             "RDC 665 Art.41",
@@ -8171,7 +8059,7 @@ def _build_anvisa_profile() -> RegulationProfile:
             "Article 50 covers identification.",
             "第50條涵蓋識別。",
         ),
-        "7.5.9": (
+        "7.5.9.1": (
             "RDC 665 Art.51",
             "Article 51 covers traceability.",
             "第51條涵蓋追溯性。",
@@ -8217,7 +8105,7 @@ def _build_anvisa_profile() -> RegulationProfile:
             "Article 61 covers product monitoring.",
             "第61條涵蓋產品監督。",
         ),
-        "8.3": (
+        "8.3.1": (
             "RDC 665 Art.62",
             "Article 62 covers nonconforming product.",
             "第62條涵蓋不合格品。",
@@ -8305,16 +8193,16 @@ def _build_anvisa_profile() -> RegulationProfile:
             confidence=0.90,
         ),
     ]
-    iso_mapped["4.2.4"].within_clause_deltas = [
+    iso_mapped["4.2.5"].within_clause_deltas = [
         WithinClauseDelta(
             delta_id="ANVISA-WITHIN-4.2.4-001",
-            iso_clause="4.2.4",
+            iso_clause="4.2.5",
             title_en="Record Retention — 5 Years After Cessation + Device Useful Life",
             title_zh="記錄保存 — 停產後5年加上器材使用壽命",
             title_ja="記録保持 — 生産終了後5年＋機器の耐用年数",
-            iso_baseline_en="ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years.",
-            iso_baseline_zh="ISO 13485 條款 4.2.4 要求記錄保存至器材壽命期間，最少2年。",
-            iso_baseline_ja="ISO 13485 Cl. 4.2.4 は少なくとも機器寿命または2年を要求。",
+            iso_baseline_en="ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years.",
+            iso_baseline_zh="ISO 13485 條款 4.2.5 要求記錄保存至器材壽命期間，最少2年。",
+            iso_baseline_ja="ISO 13485 Cl. 4.2.5 は少なくとも機器寿命または2年を要求。",
             country_specific_en=(
                 "RDC 665/2022 Art. 80: Records must be retained for at least 5 years after the device "
                 "has been taken off the market, or for the useful life of the device plus 5 years, "
@@ -8489,7 +8377,7 @@ def _build_anvisa_profile() -> RegulationProfile:
                 "所有醫療器材標籤、使用說明書和向ANVISA的法規提交文件必須使用"
                 "巴西葡萄牙文。QMS文件在ANVISA稽查時必須有葡萄牙文版本。"
             ),
-            related_iso_clauses=["4.2.3", "7.5.1", "7.5.8"],
+            related_iso_clauses=["4.2.4", "7.5.1", "7.5.8"],
             audit_impact="major",
             audit_question_en=(
                 "Are labels, IFU, and regulatory submissions in Brazilian Portuguese? "
@@ -8505,11 +8393,11 @@ def _build_anvisa_profile() -> RegulationProfile:
             ],
             rationale_en=(
                 "Portuguese language is a Brazilian market access requirement. "
-                "ISO 13485 does not specify language. Closest to 4.2.3, 7.5.1, 7.5.8."
+                "ISO 13485 does not specify language. Closest to 4.2.4, 7.5.1, 7.5.8."
             ),
             rationale_zh=(
                 "葡萄牙文是巴西市場准入要求。ISO 13485未規定語言。"
-                "最接近4.2.3、7.5.1、7.5.8。"
+                "最接近4.2.4、7.5.1、7.5.8。"
             ),
             method=MappingMethod.SEMANTIC_EN,
             confidence=0.90,
@@ -8569,6 +8457,8 @@ def _build_tga_profile() -> RegulationProfile:
     iso_mapped: dict[str, ClauseMapping] = {}
 
     # TGA requires ISO 13485 certification — all clauses are adopted
+    # Keys use ISO 13485:2016 numbering. Entries written against the legacy
+    # checklist ids were remapped in the 2026-12 renumbering (clause_numbering.py).
     tga_clause_map = {
         "4.1": (
             "TG(MD)R Sch.3 Part 1.2",
@@ -8587,18 +8477,18 @@ def _build_tga_profile() -> RegulationProfile:
         ),
         "4.2.3": (
             "TG(MD)R Sch.3 Part 1.2",
-            "Document control adopted via ISO 13485.",
-            "文件管制通過ISO 13485採用。",
+            "Medical device file adopted via ISO 13485.",
+            "醫療器材檔案通過ISO 13485採用。",
         ),
         "4.2.4": (
             "TG(MD)R Sch.3 Part 1.2",
-            "Record control adopted via ISO 13485.",
-            "記錄管制通過ISO 13485採用。",
+            "Document control adopted via ISO 13485.",
+            "文件管制通過ISO 13485採用。",
         ),
         "4.2.5": (
             "TG(MD)R Sch.3 Part 1.2",
-            "Medical device file adopted via ISO 13485.",
-            "醫療器材檔案通過ISO 13485採用。",
+            "Record control adopted via ISO 13485.",
+            "記錄管制通過ISO 13485採用。",
         ),
         "5.1": (
             "TG(MD)R Sch.3 Part 1.2",
@@ -8700,55 +8590,51 @@ def _build_tga_profile() -> RegulationProfile:
             "Communication adopted via ISO 13485.",
             "溝通通過ISO 13485採用。",
         ),
-        "7.3.1": (
+        "7.3.2": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design planning adopted via ISO 13485.",
             "設計規劃通過ISO 13485採用。",
         ),
-        "7.3.2": (
+        "7.3.3": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design input adopted via ISO 13485.",
             "設計輸入通過ISO 13485採用。",
         ),
-        "7.3.3": (
+        "7.3.4": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design output adopted via ISO 13485.",
             "設計輸出通過ISO 13485採用。",
         ),
-        "7.3.4": (
+        "7.3.5": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design review adopted via ISO 13485.",
             "設計審查通過ISO 13485採用。",
         ),
-        "7.3.5": (
+        "7.3.6": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design verification adopted via ISO 13485.",
             "設計驗證通過ISO 13485採用。",
         ),
-        "7.3.6": (
+        "7.3.7": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design validation adopted via ISO 13485.",
             "設計確認通過ISO 13485採用。",
         ),
-        "7.3.7": (
+        "7.3.8": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design transfer adopted via ISO 13485.",
             "設計轉移通過ISO 13485採用。",
         ),
-        "7.3.8": (
+        "7.3.9": (
             "TG(MD)R Sch.3 Part 1.2",
             "Design change control adopted via ISO 13485.",
             "設計變更管制通過ISO 13485採用。",
         ),
-        "7.3.9": (
-            "TG(MD)R Sch.3 Part 1.2",
-            "Design files adopted via ISO 13485.",
-            "設計檔案通過ISO 13485採用。",
-        ),
+        # 2026-12 renumbering: merged from legacy ids 7.3.9 + 7.3.10.
         "7.3.10": (
             "TG(MD)R Sch.3 Part 1.2",
-            "Design documentation adopted via ISO 13485.",
-            "設計文件通過ISO 13485採用。",
+            "Design files adopted via ISO 13485. Design documentation adopted via ISO 13485.",
+            "設計檔案通過ISO 13485採用。設計文件通過ISO 13485採用。",
         ),
         "7.4.1": (
             "TG(MD)R Sch.3 Part 1.2",
@@ -8780,7 +8666,7 @@ def _build_tga_profile() -> RegulationProfile:
             "Identification adopted via ISO 13485.",
             "識別通過ISO 13485採用。",
         ),
-        "7.5.9": (
+        "7.5.9.1": (
             "TG(MD)R Sch.3 Part 1.2",
             "Traceability adopted via ISO 13485.",
             "追溯性通過ISO 13485採用。",
@@ -8830,7 +8716,7 @@ def _build_tga_profile() -> RegulationProfile:
             "Product monitoring adopted via ISO 13485.",
             "產品監督通過ISO 13485採用。",
         ),
-        "8.3": (
+        "8.3.1": (
             "TG(MD)R Sch.3 Part 1.2",
             "Nonconforming product adopted via ISO 13485.",
             "不合格品通過ISO 13485採用。",
@@ -9125,6 +9011,13 @@ def _build_tga_profile() -> RegulationProfile:
 
 PREDEFINED_REGULATIONS: dict[str, RegulationProfile] = {}
 
+# Serialises every writer of PREDEFINED_REGULATIONS (registry rebuild, save,
+# load of one file, cleanup).  Readers do not take it: each write replaces or
+# deletes one whole profile, which is atomic for a dict, and code that loops
+# over the registry iterates over a list() copy.  Re-entrant so that one
+# writer may call another.
+_REGISTRY_LOCK = threading.RLock()
+
 
 def _init_predefined() -> None:
     """Initialize predefined regulation profiles."""
@@ -9136,9 +9029,37 @@ def _init_predefined() -> None:
     PREDEFINED_REGULATIONS["PMDA"] = _build_pmda_profile()
     PREDEFINED_REGULATIONS["ANVISA"] = _build_anvisa_profile()
     PREDEFINED_REGULATIONS["TGA"] = _build_tga_profile()
+    # 2026-12 renumbering: clauses that exist only in ISO 13485:2016 numbering
+    # (7.3.1 "Design and development - General") were never analysed for these
+    # hand-built profiles. Record that explicitly instead of inventing a
+    # regulatory claim (QMSR already maps every checklist clause itself).
+    for profile in PREDEFINED_REGULATIONS.values():
+        for cid in CLAUSES_NEW_IN_2016_NUMBERING:
+            if cid not in profile.iso_mapped:
+                profile.iso_mapped[cid] = ClauseMapping(
+                    iso_clause=cid,
+                    status=MappingStatus.NOT_ANALYZED,
+                    regulation_ref="",
+                    rationale_en=(
+                        "Not analysed: clause added to the checklist by the 2026-12 "
+                        "ISO 13485:2016 renumbering."
+                    ),
+                    rationale_zh="尚未分析：此條款於 2026-12 依 ISO 13485:2016 重新編號時加入檢核表。",
+                    method=MappingMethod.CLAUSE_STRUCTURE,
+                    confidence=0.0,
+                    notes="[ISO 13485:2016 renumbering 2026-12]",
+                    provenance={"added_by_renumbering": True},
+                )
 
 
 _init_predefined()
+
+# Pristine copies of the code-built profiles, taken before any injection or
+# merge.  _rebuild_registry() starts every rebuild from deep copies of these,
+# so a second load_all_crawled_regulations() produces the same registry as the
+# first one instead of working on profiles an earlier call already merged.
+# Never handed out and never mutated.
+_PRISTINE_PREDEFINED: dict[str, RegulationProfile] = copy.deepcopy(PREDEFINED_REGULATIONS)
 
 
 # ============================================================
@@ -9148,13 +9069,15 @@ _init_predefined()
 # ClauseMapping objects are created dynamically by LLM/crawler.
 # ============================================================
 
-def _inject_static_within_clause_deltas() -> None:  # noqa: C901
+def _inject_static_within_clause_deltas(registry: Optional[dict] = None) -> None:  # noqa: C901
     """Inject pre-researched WithinClauseDelta records into ALL profiles.
 
     Uses a MERGE strategy: builder-set deltas (predefined profiles) are
     preserved; only new delta_ids not already present are appended.
     Called twice — once after _init_predefined() (predefined profiles) and
-    once after load_all_crawled_regulations() (crawled profiles).
+    once after the crawled profiles are merged (see _rebuild_registry()).
+    ``registry`` is the profile dict to update (default: PREDEFINED_REGULATIONS);
+    _rebuild_registry() passes the new registry it is building.
 
     Coverage: 32 countries × 12 clause categories ≈ 120+ entries.
     """
@@ -9162,21 +9085,21 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
     _AE_EN  = "ISO 13485 Cl. 8.2.3 requires regulatory reporting but specifies no absolute timeline."
     _AE_ZH  = "ISO 13485 條款 8.2.3 要求法規通報，但未規定絕對時限。"
     _AE_JA  = "ISO 13485 Cl. 8.2.3 は規制報告を要求するが、絶対的なタイムラインは規定しない。"
-    _REC_EN = "ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years."
-    _REC_ZH = "ISO 13485 條款 4.2.4 要求記錄保存至器材壽命，最少 2 年。"
-    _REC_JA = "ISO 13485 Cl. 4.2.4 は少なくとも機器寿命または2年を要求。"
-    _FSC_EN = "ISO 13485 Cl. 8.3.2 requires control of nonconforming product after delivery; no reporting timeline specified."
-    _FSC_ZH = "ISO 13485 條款 8.3.2 要求管制交付後不合格品，但未規定通報時限。"
-    _FSC_JA = "ISO 13485 Cl. 8.3.2 は出荷後不適合品の管理を要求するが、報告タイムラインは規定しない。"
+    _REC_EN = "ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years."
+    _REC_ZH = "ISO 13485 條款 4.2.5 要求記錄保存至器材壽命，最少 2 年。"
+    _REC_JA = "ISO 13485 Cl. 4.2.5 は少なくとも機器寿命または2年を要求。"
+    _FSC_EN = "ISO 13485 Cl. 8.3.3 requires control of nonconforming product after delivery; no reporting timeline specified."
+    _FSC_ZH = "ISO 13485 條款 8.3.3 要求管制交付後不合格品，但未規定通報時限。"
+    _FSC_JA = "ISO 13485 Cl. 8.3.3 は出荷後不適合品の管理を要求するが、報告タイムラインは規定しない。"
     _LBL_EN = "ISO 13485 Cl. 7.5.1 requires controlled production including labeling; no specific language mandated."
     _LBL_ZH = "ISO 13485 條款 7.5.1 要求管制生產（含標示），但未規定特定語言。"
     _LBL_JA = "ISO 13485 Cl. 7.5.1 は標示を含む生産管理を要求するが、特定言語は規定しない。"
-    _UDI_EN = "ISO 13485 Cl. 7.5.9.2 requires traceability for UDI-bearing devices; no national UDI system mandated."
-    _UDI_ZH = "ISO 13485 條款 7.5.9.2 要求具 UDI 器材的追溯性，但未強制特定國家 UDI 系統。"
-    _UDI_JA = "ISO 13485 Cl. 7.5.9.2 はUDI機器の追跡可能性を要求するが、特定国家UDIシステムは義務付けない。"
-    _CLN_EN = "ISO 13485 Cl. 7.3.6 requires design validation; clinical evaluation scope is not prescriptively defined."
-    _CLN_ZH = "ISO 13485 條款 7.3.6 要求設計驗證；未規定臨床評估的具體範疇。"
-    _CLN_JA = "ISO 13485 Cl. 7.3.6 は設計バリデーションを要求するが、臨床評価の範囲を規定しない。"
+    _UDI_EN = "ISO 13485 Cl. 7.5.8 requires a documented system to assign UDI where required by applicable regulatory requirements; no national UDI system mandated."
+    _UDI_ZH = "ISO 13485 條款 7.5.8 要求於適用法規要求時建立文件化的 UDI 指派系統，但未強制特定國家 UDI 系統。"
+    _UDI_JA = "ISO 13485 Cl. 7.5.8 は規制要求事項で求められる場合にUDIを割り当てるシステムの文書化を要求するが、特定国家UDIシステムは義務付けない。"
+    _CLN_EN = "ISO 13485 Cl. 7.3.7 requires design validation; clinical evaluation scope is not prescriptively defined."
+    _CLN_ZH = "ISO 13485 條款 7.3.7 要求設計驗證；未規定臨床評估的具體範疇。"
+    _CLN_JA = "ISO 13485 Cl. 7.3.7 は設計バリデーションを要求するが、臨床評価の範囲を規定しない。"
 
     def _wd(did, clause, t_en, t_zh, t_ja, b_en, b_zh, b_ja,
             cs_en, cs_zh, cs_ja, ref, orig, lang, eng, dtype, impact, evid, conf=0.85):
@@ -9327,16 +9250,16 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                     confidence=0.85,
                 ),
             ],
-            "4.2.4": [
+            "4.2.5": [
                 WithinClauseDelta(
                     delta_id="KR-WITHIN-4.2.4-001",
-                    iso_clause="4.2.4",
+                    iso_clause="4.2.5",
                     title_en="Record Retention — 10 Years (Implantables) / 3 Years (Others)",
                     title_zh="記錄保存 — 植入物10年 / 其他3年",
                     title_ja="記録保持 — 植込み型10年/その他3年",
-                    iso_baseline_en="ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years.",
-                    iso_baseline_zh="ISO 13485 條款 4.2.4 要求記錄保存至器材壽命，最少2年。",
-                    iso_baseline_ja="ISO 13485 Cl. 4.2.4 は少なくとも機器寿命または2年を要求。",
+                    iso_baseline_en="ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years.",
+                    iso_baseline_zh="ISO 13485 條款 4.2.5 要求記錄保存至器材壽命，最少2年。",
+                    iso_baseline_ja="ISO 13485 Cl. 4.2.5 は少なくとも機器寿命または2年を要求。",
                     country_specific_en=(
                         "의료기기법 시행규칙 §29: Quality records must be retained for at least 10 years "
                         "after the device is taken off the market for implantable devices, and at least "
@@ -9562,8 +9485,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
         # ── Additional entries for predefined profiles (new clauses) ────────
         # EU MDR additional clauses
         "EU_MDR": {
-            "7.3.6": [_wd(
-                "EU-MDR-WITHIN-7.3.6-001", "7.3.6",
+            "7.3.7": [_wd(
+                "EU-MDR-WITHIN-7.3.6-001", "7.3.7",
                 "Clinical Evaluation — CER + PMCF Mandatory (Art. 61 + Annex XIV)",
                 "臨床評估 — CER + PMCF 強制（Art.61 + Annex XIV）",
                 "臨床評価 — CER + PMCF 必須（Art.61 + Annex XIV）",
@@ -9616,8 +9539,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "PMS Report (Class I) / PMS報告（Class I）"],
                 0.98,
             )],
-            "8.3.2": [_wd(
-                "EU-MDR-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "EU-MDR-WITHIN-8.3.2-001", "8.3.3",
                 "FSCA Notification — Immediate / Field Safety Notice Mandatory",
                 "FSCA 通知 — 立即通知 / 現場安全通知強制",
                 "FSCA通知 — 即時/フィールド安全通知必須",
@@ -9666,14 +9589,14 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "MDCG 2019-16 compliance evidence / MDCG 2019-16符合性證據"],
                 0.95,
             )],
-            "4.2.5": [_wd(
-                "EU-MDR-WITHIN-4.2.5-001", "4.2.5",
+            "4.2.3": [_wd(
+                "EU-MDR-WITHIN-4.2.5-001", "4.2.3",
                 "Technical Documentation — Annex II/III Format (Far Beyond ISO Device File)",
                 "技術文件 — Annex II/III 格式（遠超 ISO Device File）",
                 "技術文書 — Annex II/IIIフォーマット（ISOデバイスファイルを大きく超える）",
-                "ISO 13485 Cl. 4.2.5 requires a medical device file; format not prescribed.",
-                "ISO 13485 條款 4.2.5 要求器材主檔案；未規定格式。",
-                "ISO 13485 Cl. 4.2.5 は医療機器ファイルを要求するが、フォーマットは規定しない。",
+                "ISO 13485 Cl. 4.2.3 requires a medical device file; format not prescribed.",
+                "ISO 13485 條款 4.2.3 要求器材主檔案；未規定格式。",
+                "ISO 13485 Cl. 4.2.3 は医療機器ファイルを要求するが、フォーマットは規定しない。",
                 ("EU MDR Annex II: Technical Documentation must include: (1) device description and specification; "
                  "(2) labeling; (3) design/manufacturing information; (4) GSPR compliance documentation; "
                  "(5) benefit-risk analysis; (6) product verification/validation; (7) post-market surveillance. "
@@ -9745,8 +9668,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "Contract manufacturer NB access clause / 委外製造商NB存取條款"],
                 0.90,
             )],
-            "7.5.9.2": [_wd(
-                "EU-MDR-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "EU-MDR-WITHIN-7.5.9.2-001", "7.5.8",
                 "EUDAMED UDI Registration — Mandatory for All Devices",
                 "EUDAMED UDI 登錄 — 所有器材強制",
                 "EUDAMED UDI登録 — 全機器必須",
@@ -9775,8 +9698,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── US FDA QMSR — additional clauses ──────────────────────────────
         "QMSR": {
-            "7.5.9.2": [_wd(
-                "QMSR-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "QMSR-WITHIN-7.5.9.2-001", "7.5.8",
                 "FDA UDI — GUDID Database Registration (Class II/III)",
                 "FDA UDI — GUDID 資料庫登錄（Class II/III）",
                 "FDA UDI — GUDIDデータベース登録（Class II/III）",
@@ -9799,8 +9722,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AIDC and HRI on device labels / 器材標籤上之AIDC與HRI"],
                 0.98,
             )],
-            "8.3.2": [_wd(
-                "QMSR-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "QMSR-WITHIN-8.3.2-001", "8.3.3",
                 "FDA Recall — 10-Day Notification (Class I/II) / 24-Hour (Class III)",
                 "FDA 回收 — 10天通知（Class I/II）/ 24小時（Class III）",
                 "FDA リコール — 10日通知（Class I/II）/ 24時間（Class III）",
@@ -9910,8 +9833,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── Taiwan TFDA — additional clauses ──────────────────────────────
         "TFDA": {
-            "8.3.2": [_wd(
-                "TFDA-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "TFDA-WITHIN-8.3.2-001", "8.3.3",
                 "Device Recall Notification — 30-Day TFDA Notification",
                 "器材回收通報 — 30天 TFDA 通報",
                 "機器リコール通報 — 30日TFDA通報",
@@ -9938,8 +9861,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── Canada Health Canada — additional clauses ──────────────────────
         "HC": {
-            "8.3.2": [_wd(
-                "HC-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "HC-WITHIN-8.3.2-001", "8.3.3",
                 "Recall — 3-Business-Day Notification to Health Canada",
                 "回收 — 3個工作日內通知 Health Canada",
                 "リコール — 3営業日以内にHealth Canadaへ通知",
@@ -9964,8 +9887,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── Japan PMDA — additional clauses ──────────────────────────────
         "PMDA": {
-            "7.3.6": [_wd(
-                "PMDA-WITHIN-7.3.6-001", "7.3.6",
+            "7.3.7": [_wd(
+                "PMDA-WITHIN-7.3.6-001", "7.3.7",
                 "Clinical Data — Japan-Specific Trial or Prior Approval Data Required",
                 "臨床數據 — 日本特有臨床試驗或先前核准數據",
                 "臨床データ — 日本固有の治験または承認済みデータが必要",
@@ -10017,8 +9940,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "Periodic Safety Update Report to PMDA / 向PMDA提交之定期安全性更新報告"],
                 0.85,
             )],
-            "8.3.2": [_wd(
-                "PMDA-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "PMDA-WITHIN-8.3.2-001", "8.3.3",
                 "Device Recall — Immediate MHLW Notification (薬機法 Art.68-11)",
                 "器材回收 — 立即通報厚生勞動省（薬機法 Art.68-11）",
                 "機器リコール — 即時MHLW通知（薬機法 Art.68-11）",
@@ -10096,8 +10019,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── Brazil ANVISA — additional clauses ────────────────────────────
         "ANVISA": {
-            "8.3.2": [_wd(
-                "ANVISA-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "ANVISA-WITHIN-8.3.2-001", "8.3.3",
                 "Recall — 15-Day ANVISA Notification (RDC 665/2022)",
                 "回收 — 15天 ANVISA 通報（RDC 665/2022）",
                 "リコール — 15日ANVISA通知（RDC 665/2022）",
@@ -10124,8 +10047,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
 
         # ── Australia TGA — additional clauses ────────────────────────────
         "TGA": {
-            "4.2.4": [_wd(
-                "TGA-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "TGA-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — Useful Life + 5 Years",
                 "記錄保存 — 使用壽命 + 5 年",
                 "記録保持 — 耐用年数＋5年",
@@ -10145,8 +10068,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "15-year retention for implantables / 植入物15年保存記錄"],
                 0.90,
             )],
-            "7.5.9.2": [_wd(
-                "TGA-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "TGA-WITHIN-7.5.9.2-001", "7.5.8",
                 "TGA UDI — Mandatory from 2025 (Phased by Risk Class)",
                 "TGA UDI — 2025年起強制（依風險分類分階段）",
                 "TGA UDI — 2025年から必須（リスククラス別に段階的）",
@@ -10168,8 +10091,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "GS1/HIBCC issuing agency registration / GS1/HIBCC發碼機構登錄"],
                 0.85,
             )],
-            "8.3.2": [_wd(
-                "TGA-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "TGA-WITHIN-8.3.2-001", "8.3.3",
                 "Recall — 2-Day (Class 1) / 5-Day (Class 2/3) TGA Notification",
                 "回收 — 2天（Class 1）/ 5天（Class 2/3）TGA 通報",
                 "リコール — 2日（Class 1）/ 5日（Class 2/3）TGA通知",
@@ -10226,8 +10149,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "Adverse event evaluation procedure / 不良事件評估程序"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "IL-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "IL-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -10241,8 +10164,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["Record retention policy showing 5-year minimum / 5年最低要求記錄保存政策"],
                 0.75,
             )],
-            "8.3.2": [_wd(
-                "IL-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "IL-WITHIN-8.3.2-001", "8.3.3",
                 "Recall Notification — 15-Day MOH Notification",
                 "回收通報 — 15天衛生部通報",
                 "リコール通報 — 15日MOH通知",
@@ -10275,8 +10198,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AIS system registration / AIS系統登錄"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "RU-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "RU-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -10325,8 +10248,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "MedSafety portal registration / MedSafety入口登錄"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "ZA-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "ZA-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — Device Lifetime + 5 Years",
                 "記錄保存 — 器材壽命 + 5 年",
                 "記録保持 — 機器耐用年数＋5年",
@@ -10359,8 +10282,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AE report within 30 days / 30天內不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "ID-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "ID-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -10408,8 +10331,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "Tiered AE reporting procedure / 分級不良事件通報程序"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "CO-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "CO-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Post-Commercialization",
                 "記錄保存 — 商業化後5年",
                 "記録保持 — 市場投入後5年",
@@ -10457,8 +10380,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "FSCA notification to TITCK / FSCA通知TITCK"],
                 0.85,
             )],
-            "4.2.4": [_wd(
-                "TR-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "TR-WITHIN-4.2.4-001", "4.2.5",
                 "Technical Documentation Retention — 10 Years (EU MDR Equivalent)",
                 "技術文件保存 — 10年（EU MDR 等同）",
                 "技術文書保持 — 10年（EU MDR相当）",
@@ -10505,8 +10428,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["EDA AE report within 30 days / 30天內EDA不良事件報告"],
                 0.75,
             )],
-            "4.2.4": [_wd(
-                "EG-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "EG-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -10553,8 +10476,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["COFEPRIS AE report within 3/5/15 days / 3/5/15天內COFEPRIS不良事件報告"],
                 0.85,
             )],
-            "4.2.4": [_wd(
-                "MX-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "MX-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years After Product Expiry",
                 "記錄保存 — 產品有效期後5年",
                 "記録保持 — 製品の有効期限後5年",
@@ -10602,8 +10525,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["ISP AE report within 15/30 days / 15/30天內ISP不良事件報告"],
                 0.75,
             )],
-            "4.2.4": [_wd(
-                "CL-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "CL-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -10651,8 +10574,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AE report within 15/30 days / 15/30天內不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "SA-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "SA-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 10 Years Minimum",
                 "記錄保存 — 最少10年",
                 "記録保持 — 最低10年",
@@ -10699,8 +10622,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["Thai FDA AE report within 30 days / 30天內泰國FDA不良事件報告"],
                 0.75,
             )],
-            "4.2.4": [_wd(
-                "TH-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "TH-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 3 Years Minimum (Same as TFDA, Stricter than ISO 2yr)",
                 "記錄保存 — 最少3年",
                 "記録保持 — 最低3年",
@@ -10747,8 +10670,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["Swissmedic serious incident report within 15/2 days / 15/2天內Swissmedic嚴重事故報告"],
                 0.85,
             )],
-            "4.2.4": [_wd(
-                "CH-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "CH-WITHIN-4.2.4-001", "4.2.5",
                 "Technical Documentation Retention — 10 Years (EU MDR Equivalent)",
                 "技術文件保存 — 10年（EU MDR 等同）",
                 "技術文書保持 — 10年（EU MDR相当）",
@@ -10762,8 +10685,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["10-year (15-year implants) record retention / 10年（植入物15年）記錄保存"],
                 0.85,
             )],
-            "7.3.6": [_wd(
-                "CH-WITHIN-7.3.6-001", "7.3.6",
+            "7.3.7": [_wd(
+                "CH-WITHIN-7.3.6-001", "7.3.7",
                 "Clinical Evaluation — CER + PMCF Required (EU MDR Equivalent)",
                 "臨床評估 — CER + PMCF 強制（EU MDR 等同）",
                 "臨床評価 — CER + PMCF 必須（EU MDR相当）",
@@ -10812,8 +10735,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AE report within 48h/30 days / 48小時/30天內不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "NZ-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "NZ-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — Useful Life + 5 Years (TGA Equivalent)",
                 "記錄保存 — 使用壽命 + 5 年（同 TGA）",
                 "記録保持 — 耐用年数＋5年（TGA相当）",
@@ -10845,8 +10768,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["Philippine FDA AE report within 30 days / 30天內菲律賓FDA不良事件報告"],
                 0.75,
             )],
-            "4.2.4": [_wd(
-                "PH-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "PH-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — Device Lifetime + 5 Years",
                 "記錄保存 — 器材壽命 + 5 年",
                 "記録保持 — 機器耐用年数＋5年",
@@ -10878,8 +10801,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["Vietnam MOH AE report within 10/30 days / 10/30天內越南衛生部不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "VN-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "VN-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years After Last Batch Release",
                 "記錄保存 — 最後一批放行後5年",
                 "記録保持 — 最終ロットリリース後5年",
@@ -10926,8 +10849,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["ANMAT AE report within 72h/15/30 days / 72小時/15/30天內ANMAT不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "AR-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "AR-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years After Market Withdrawal",
                 "記錄保存 — 退出市場後5年",
                 "記録保持 — 市場撤退後5年",
@@ -10975,8 +10898,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "AE report within 10/30 days / 10/30天內不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "AE-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "AE-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 10 Years Minimum",
                 "記錄保存 — 最少10年",
                 "記録保持 — 最低10年",
@@ -11023,8 +10946,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["MDA AE report within 30 days / 30天內MDA不良事件報告"],
                 0.80,
             )],
-            "4.2.4": [_wd(
-                "MY-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "MY-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years or Device Lifetime (Whichever Greater)",
                 "記錄保存 — 5年或器材壽命取較長者",
                 "記録保持 — 5年または機器耐用年数のいずれか長い方",
@@ -11055,7 +10978,7 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
 
-        # ── EU MDR 4.2.4 (retention 10 years) ────────────────────────────
+        # ── EU MDR 4.2.5 (retention 10 years) ────────────────────────────
         "EU_MDR_rec": {  # merged below into EU_MDR
         },
 
@@ -11066,8 +10989,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
     # We add additional clause deltas here by direct manipulation.
     _extra: dict[str, dict[str, list]] = {
         "UK_MHRA": {
-            "4.2.4": [_wd(
-                "UK-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "UK-WITHIN-4.2.4-001", "4.2.5",
                 "Technical Documentation Retention — 10 Years (EU MDR Equivalent)",
                 "技術文件保存 — 10年（EU MDR 等同）",
                 "技術文書保持 — 10年（EU MDR相当）",
@@ -11081,8 +11004,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["10-year (15-year implants) technical documentation retention / 10年（植入物15年）技術文件保存"],
                 0.85,
             )],
-            "7.5.9.2": [_wd(
-                "UK-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "UK-WITHIN-7.5.9.2-001", "7.5.8",
                 "UKCA UDI — Mandatory from 2025 (Class III First)",
                 "UKCA UDI — 2025年起強制（Class III 優先）",
                 "UKCA UDI — 2025年から必須（Class IIIから）",
@@ -11097,8 +11020,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "UDI implementation timeline plan / UDI實施時程計畫"],
                 0.80,
             )],
-            "8.3.2": [_wd(
-                "UK-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "UK-WITHIN-8.3.2-001", "8.3.3",
                 "FSCA Notification — 15-Day / Field Safety Notice Mandatory",
                 "FSCA 通知 — 15天 / 現場安全通知強制",
                 "FSCA通知 — 15日/フィールド安全通知必須",
@@ -11115,8 +11038,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
         "KR_MFDS": {
-            "7.5.9.2": [_wd(
-                "KR-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "KR-WITHIN-7.5.9.2-001", "7.5.8",
                 "K-UDI — Mandatory Since 2019 (Class 4) / 2021 (Class 3)",
                 "K-UDI — 2019年起強制（Class 4）/ 2021年（Class 3）",
                 "K-UDI — 2019年から必須（Class 4）/2021年（Class 3）",
@@ -11131,8 +11054,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "K-UDI implementation plan by device class / 依器材分類之K-UDI實施計畫"],
                 0.90,
             )],
-            "8.3.2": [_wd(
-                "KR-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "KR-WITHIN-8.3.2-001", "8.3.3",
                 "Recall Notification — 15-Day MFDS Notification",
                 "回收通報 — 15天 MFDS 通報",
                 "リコール通報 — 15日MFDS通知",
@@ -11166,8 +11089,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
         "CN_NMPA": {
-            "4.2.4": [_wd(
-                "CN-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "CN-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 10 Years (Class III) / 5 Years (Class II) / 3 Years (Class I)",
                 "記錄保存 — III類10年 / II類5年 / I類3年",
                 "記録保持 — クラスIII: 10年/クラスII: 5年/クラスI: 3年",
@@ -11183,8 +11106,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "10-year retention for Class III / Class III的10年保存記錄"],
                 0.90,
             )],
-            "8.3.2": [_wd(
-                "CN-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "CN-WITHIN-8.3.2-001", "8.3.3",
                 "Recall Notification — 1-Day (Class III) / 3-Day (Class II) / 10-Day (Class I)",
                 "回收通報 — III類1天 / II類3天 / I類10天",
                 "リコール通報 — Class III: 1日/Class II: 3日/Class I: 10日",
@@ -11219,8 +11142,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                  "Qualification evidence / 資格證明"],
                 0.90,
             )],
-            "7.5.9.2": [_wd(
-                "CN-WITHIN-7.5.9.2-001", "7.5.9.2",
+            "7.5.8": [_wd(
+                "CN-WITHIN-7.5.9.2-001", "7.5.8",
                 "NMPA UDI System — Mandatory Since 2022 (Class III) / 2023 (Class II)",
                 "NMPA UDI 系統 — 2022年起強制（III類）/ 2023年起（II類）",
                 "NMPA UDIシステム — 2022年から必須（ClassIII）/2023年（ClassII）",
@@ -11239,8 +11162,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
         "SG_HSA": {
-            "4.2.4": [_wd(
-                "SG-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "SG-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years Minimum",
                 "記錄保存 — 最少5年",
                 "記録保持 — 最低5年",
@@ -11254,8 +11177,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["5-year record retention policy / 5年記錄保存政策"],
                 0.80,
             )],
-            "8.3.2": [_wd(
-                "SG-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "SG-WITHIN-8.3.2-001", "8.3.3",
                 "Recall Notification — 3 Working Days to HSA",
                 "回收通報 — 3個工作日內通報 HSA",
                 "リコール通報 — 3営業日以内にHSAへ通知",
@@ -11271,8 +11194,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
         "IN_CDSCO": {
-            "4.2.4": [_wd(
-                "IN-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "IN-WITHIN-4.2.4-001", "4.2.5",
                 "Record Retention — 5 Years or Device Lifetime (Whichever Greater)",
                 "記錄保存 — 5年或器材壽命取較長者",
                 "記録保持 — 5年または機器耐用年数のいずれか長い方",
@@ -11286,8 +11209,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
                 ["5-year or device lifetime retention policy / 5年或器材壽命保存政策"],
                 0.80,
             )],
-            "8.3.2": [_wd(
-                "IN-WITHIN-8.3.2-001", "8.3.2",
+            "8.3.3": [_wd(
+                "IN-WITHIN-8.3.2-001", "8.3.3",
                 "Recall Notification — CDSCO Notification Required",
                 "回收通報 — 強制通報 CDSCO",
                 "リコール通報 — CDSCO通知が必要",
@@ -11304,8 +11227,8 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             )],
         },
         "EU_MDR": {
-            "4.2.4": [_wd(
-                "EU-MDR-WITHIN-4.2.4-001", "4.2.4",
+            "4.2.5": [_wd(
+                "EU-MDR-WITHIN-4.2.4-001", "4.2.5",
                 "Technical Documentation Retention — 10 Years (15 Years for Implantables)",
                 "技術文件保存 — 10年（植入物15年）",
                 "技術文書保持 — 10年（植込み型15年）",
@@ -11330,7 +11253,7 @@ def _inject_static_within_clause_deltas() -> None:  # noqa: C901
             # Skip placeholder keys
             if profile_id.endswith("_extra") or profile_id.endswith("_rec"):
                 continue
-            profile = PREDEFINED_REGULATIONS.get(profile_id)
+            profile = (PREDEFINED_REGULATIONS if registry is None else registry).get(profile_id)
             if profile is None:
                 continue
             for clause_id, deltas in clause_map.items():
@@ -11350,28 +11273,31 @@ _inject_static_within_clause_deltas()
 
 
 
-def _inject_extra2_deltas() -> None:  # noqa: C901
-    """Gap-fill WithinClauseDeltas — all 30 countries, all 8 target clauses."""
+def _inject_extra2_deltas(registry: Optional[dict] = None) -> None:  # noqa: C901
+    """Gap-fill WithinClauseDeltas — all 30 countries, all 8 target clauses.
+
+    ``registry`` is the profile dict to update (default: PREDEFINED_REGULATIONS).
+    """
     from src.analysis.compliance_rules import WithinClauseDelta, PREDEFINED_REGULATIONS
 
-    _RE = "ISO 13485 Cl. 4.2.4 requires record retention for device lifetime, minimum 2 years."
-    _RZ = "ISO 13485 條款 4.2.4 要求記錄保存至器材壽命，最少 2 年。"
-    _RJ = "ISO 13485 Cl. 4.2.4 は少なくとも機器寿命または2年を要求。"
-    _FE = "ISO 13485 Cl. 8.3.2 requires control of nonconforming product after delivery; no reporting timeline specified."
-    _FZ = "ISO 13485 條款 8.3.2 要求管制交付後不合格品，但未規定通報時限。"
-    _FJ = "ISO 13485 Cl. 8.3.2 は出荷後不適合品の管理を要求するが，報告タイムラインは規定しない。"
+    _RE = "ISO 13485 Cl. 4.2.5 requires record retention for device lifetime, minimum 2 years."
+    _RZ = "ISO 13485 條款 4.2.5 要求記錄保存至器材壽命，最少 2 年。"
+    _RJ = "ISO 13485 Cl. 4.2.5 は少なくとも機器寿命または2年を要求。"
+    _FE = "ISO 13485 Cl. 8.3.3 requires control of nonconforming product after delivery; no reporting timeline specified."
+    _FZ = "ISO 13485 條款 8.3.3 要求管制交付後不合格品，但未規定通報時限。"
+    _FJ = "ISO 13485 Cl. 8.3.3 は出荷後不適合品の管理を要求するが，報告タイムラインは規定しない。"
     _AE = "ISO 13485 Cl. 8.2.3 requires regulatory reporting but specifies no absolute timeline."
     _AZ = "ISO 13485 條款 8.2.3 要求法規通報，但未規定絕對時限。"
     _AJ = "ISO 13485 Cl. 8.2.3 は規制報告を要求するが，絶対的なタイムラインは規定しない。"
     _LE = "ISO 13485 Cl. 7.5.1 requires controlled production including labeling; no specific language mandated."
     _LZ = "ISO 13485 條款 7.5.1 要求管制生產（含標示），但未規定特定語言。"
     _LJ = "ISO 13485 Cl. 7.5.1 は標示を含む生産管理を要求するが，特定言語は規定しない。"
-    _UE = "ISO 13485 Cl. 7.5.9.2 requires traceability for UDI-bearing devices; no national UDI system mandated."
-    _UZ = "ISO 13485 條款 7.5.9.2 要求具 UDI 器材的追溯性，但未強制特定國家 UDI 系統。"
-    _UJ = "ISO 13485 Cl. 7.5.9.2 はUDI機器の追跡可能性を要求するが，特定国家UDIシステムは義務付けない。"
-    _CE = "ISO 13485 Cl. 7.3.6 requires design validation; clinical evaluation scope is not prescriptively defined."
-    _CZ = "ISO 13485 條款 7.3.6 要求設計驗證；未規定臨床評估的具體範疇。"
-    _CJ = "ISO 13485 Cl. 7.3.6 は設計バリデーションを要求するが，臨床評価の範囲を規定しない。"
+    _UE = "ISO 13485 Cl. 7.5.8 requires a documented system to assign UDI where required by applicable regulatory requirements; no national UDI system mandated."
+    _UZ = "ISO 13485 條款 7.5.8 要求於適用法規要求時建立文件化的 UDI 指派系統，但未強制特定國家 UDI 系統。"
+    _UJ = "ISO 13485 Cl. 7.5.8 は規制要求事項で求められる場合にUDIを割り当てるシステムの文書化を要求するが，特定国家UDIシステムは義務付けない。"
+    _CE = "ISO 13485 Cl. 7.3.7 requires design validation; clinical evaluation scope is not prescriptively defined."
+    _CZ = "ISO 13485 條款 7.3.7 要求設計驗證；未規定臨床評估的具體範疇。"
+    _CJ = "ISO 13485 Cl. 7.3.7 は設計バリデーションを要求するが，臨床評価の範囲を規定しない。"
     _6E = "ISO 13485 Cl. 6.2 requires competence for personnel; no specific statutory quality manager defined."
     _6Z = "ISO 13485 條款 6.2 要求人員能力；未定義特定法定品質負責人。"
     _6J = "ISO 13485 Cl. 6.2 は要員の力量を要求するが，特定の法定品質責任者は規定しない。"
@@ -11392,7 +11318,7 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
 
     def _merge(pid, clause, deltas):
         from src.analysis.compliance_rules import ClauseMapping, MappingStatus, MappingMethod
-        profile = PREDEFINED_REGULATIONS.get(pid)
+        profile = (PREDEFINED_REGULATIONS if registry is None else registry).get(pid)
         if not profile:
             return
         cm = profile.iso_mapped.get(clause)
@@ -11429,8 +11355,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "UAE Cabinet Decision No. 7/2019: Technical Representative with relevant degree registered with MOHAP required.",
         "en", "", "local_authority_specific", "critical",
         ["Technical Representative appointment / 技術代表任命", "MOHAP TR registration / MOHAP TR登記"], 0.85)])
-    _merge("AE_MOHAP", "7.3.6", [_wd(
-        "AE-WITHIN-7.3.6-001", "7.3.6",
+    _merge("AE_MOHAP", "7.3.7", [_wd(
+        "AE-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Mandatory for Class B/C/D",
         "臨床證據 — B/C/D 類登記強制", "臨床エビデンス — B/C/D登録必須",
         _CE, _CZ, _CJ,
@@ -11441,8 +11367,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "UAE MOH: clinical evidence required for Class B/C/D registration.",
         "en", "", "scope_extension", "critical",
         ["Clinical Evaluation Report / 臨床評估報告"], 0.82)])
-    _merge("AE_MOHAP", "7.5.9.2", [_wd(
-        "AE-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("AE_MOHAP", "7.5.8", [_wd(
+        "AE-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Linked to MOHAP Registration Number",
         "UDI — 連結 MOHAP 登記號碼", "UDI — MOHAP登録番号と連携",
         _UE, _UZ, _UJ,
@@ -11465,8 +11391,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "UAE: active PMS program and periodic safety reports required.",
         "en", "", "local_authority_specific", "major",
         ["PMS plan / PMS計畫", "Periodic safety report / 定期安全報告"], 0.80)])
-    _merge("AE_MOHAP", "8.3.2", [_wd(
-        "AE-WITHIN-8.3.2-001", "8.3.2",
+    _merge("AE_MOHAP", "8.3.3", [_wd(
+        "AE-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 24h (Serious) / 72h (Other) to MOHAP",
         "回收通報 — 24小時（嚴重）/ 72小時（其他）", "リコール — 24時間(重大)/72時間(その他)",
         _FE, _FZ, _FJ,
@@ -11479,8 +11405,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         ["MOHAP recall notification / MOHAP回收通報", "FSN distribution / FSN發布"], 0.82)])
 
     # ── ANVISA ────────────────────────────────────────────────────────────
-    _merge("ANVISA", "4.2.4", [_wd(
-        "ANVISA-WITHIN-4.2.4-001", "4.2.4",
+    _merge("ANVISA", "4.2.5", [_wd(
+        "ANVISA-WITHIN-4.2.4-001", "4.2.5",
         "Record Retention — 5 Years (Implantables: Life + 2 Years)",
         "記錄保存 — 5年（植入物：壽命+2年）", "記録保持 — 5年（植込み型：耐用年数+2年）",
         _RE, _RZ, _RJ,
@@ -11505,8 +11431,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "pt", "ANVISA: Responsável Técnico — licensed healthcare professional registered with professional council.",
         "local_authority_specific", "critical",
         ["Responsável Técnico appointment / RT任命文件", "Professional council registration / 專業委員會登記"], 0.90)])
-    _merge("ANVISA", "7.3.6", [_wd(
-        "ANVISA-WITHIN-7.3.6-001", "7.3.6",
+    _merge("ANVISA", "7.3.7", [_wd(
+        "ANVISA-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Performance Evaluation — Mandatory Class II+ (RDC 751/2022)",
         "臨床性能評估 — Class II+ 強制", "臨床性能評価 — Class II+必須",
         _CE, _CZ, _CJ,
@@ -11531,8 +11457,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "pt", "ANVISA: all labeling must be in Portuguese.",
         "local_authority_specific", "critical",
         ["Portuguese IFU / 葡萄牙語使用說明書", "Portuguese device label / 葡萄牙語器材標籤"], 0.92)])
-    _merge("ANVISA", "7.5.9.2", [_wd(
-        "ANVISA-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("ANVISA", "7.5.8", [_wd(
+        "ANVISA-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Mandatory Class III from 2023 / Class II from 2024 (RDC 951/2022)",
         "UDI — Class III 2023起強制 / Class II 2024起", "UDI — Class III 2023年から/Class II 2024年から",
         _UE, _UZ, _UJ,
@@ -11586,8 +11512,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ANMAT: Director Técnico (licensed professional) registered with ANMAT required.",
         "local_authority_specific", "critical",
         ["Director Técnico appointment / 技術主任任命文件"], 0.85)])
-    _merge("AR_ANMAT", "7.3.6", [_wd(
-        "AR-WITHIN-7.3.6-001", "7.3.6",
+    _merge("AR_ANMAT", "7.3.7", [_wd(
+        "AR-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Data — Required for Class III/IV (ANMAT)",
         "臨床資料 — Class III/IV 強制（ANMAT）", "臨床データ — Class III/IV必須(ANMAT)",
         _CE, _CZ, _CJ,
@@ -11599,8 +11525,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ANMAT: clinical data required for Class III/IV registration.",
         "scope_extension", "critical",
         ["Clinical data package / 臨床資料包"], 0.82)])
-    _merge("AR_ANMAT", "7.5.9.2", [_wd(
-        "AR-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("AR_ANMAT", "7.5.8", [_wd(
+        "AR-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (Voluntary IMDRF Alignment)",
         "UDI — 無國家強制（自願 IMDRF）", "UDI — 国内義務化なし(自発的IMDRF)",
         _UE, _UZ, _UJ,
@@ -11624,8 +11550,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ANMAT: systematic post-market vigilance including complaint/AE analysis required.",
         "local_authority_specific", "major",
         ["PMS plan / PMS計畫", "Annual PMS review / 年度PMS審查"], 0.82)])
-    _merge("AR_ANMAT", "8.3.2", [_wd(
-        "AR-WITHIN-8.3.2-001", "8.3.2",
+    _merge("AR_ANMAT", "8.3.3", [_wd(
+        "AR-WITHIN-8.3.2-001", "8.3.3",
         "Retiro de Mercado — ANMAT Notification Within 10 Days",
         "市場回收 — 10天內通報 ANMAT", "市場回収 — 10日以内ANMAT通知",
         _FE, _FZ, _FJ,
@@ -11651,8 +11577,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Swiss MepV Art. 54: foreign manufacturers must appoint a Swissmedic-registered Swiss CH-REP.",
         "en", "", "local_authority_specific", "critical",
         ["CH-REP appointment / CH-REP任命合約", "Swissmedic CH-REP registration / CH-REP登記"], 0.90)])
-    _merge("CH_SWISSMEDIC", "7.5.9.2", [_wd(
-        "CH-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("CH_SWISSMEDIC", "7.5.8", [_wd(
+        "CH-WITHIN-7.5.9.2-001", "7.5.8",
         "Swiss UDI — EU MDR Alignment (MepV / HMG)",
         "瑞士 UDI — EU MDR 對齊", "スイスUDI — EU MDR整合",
         _UE, _UZ, _UJ,
@@ -11675,8 +11601,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Swiss MepV: SSUR/SSCP required for Class III and implantable; annual update minimum.",
         "en", "", "local_authority_specific", "critical",
         ["SSUR / SSCP document / SSUR/SSCP文件", "Annual update records / 年度更新記錄"], 0.88)])
-    _merge("CH_SWISSMEDIC", "8.3.2", [_wd(
-        "CH-WITHIN-8.3.2-001", "8.3.2",
+    _merge("CH_SWISSMEDIC", "8.3.3", [_wd(
+        "CH-WITHIN-8.3.2-001", "8.3.3",
         "FSCA — 3-Day Notification to Swissmedic",
         "FSCA 通知 — 3天內通報 Swissmedic", "FSCA通知 — 3日以内Swissmedic報告",
         _FE, _FZ, _FJ,
@@ -11702,8 +11628,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ISP Chile: Director Técnico (ISP-registered professional) required.",
         "local_authority_specific", "major",
         ["Director Técnico appointment / 技術主任任命"], 0.80)])
-    _merge("CL_ISP", "7.3.6", [_wd(
-        "CL-WITHIN-7.3.6-001", "7.3.6",
+    _merge("CL_ISP", "7.3.7", [_wd(
+        "CL-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class III (ISP)",
         "臨床證據 — Class III 強制（ISP）", "臨床エビデンス — Class III必須(ISP)",
         _CE, _CZ, _CJ,
@@ -11715,8 +11641,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ISP Chile: clinical evidence required for Class III registration.",
         "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.78)])
-    _merge("CL_ISP", "7.5.9.2", [_wd(
-        "CL-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("CL_ISP", "7.5.8", [_wd(
+        "CL-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (Voluntary IMDRF)",
         "UDI — 無國家強制（自願）", "UDI — 国内義務化なし",
         _UE, _UZ, _UJ,
@@ -11740,8 +11666,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "ISP Chile: post-market surveillance system required; annual PMS review.",
         "local_authority_specific", "major",
         ["PMS plan / PMS計畫"], 0.78)])
-    _merge("CL_ISP", "8.3.2", [_wd(
-        "CL-WITHIN-8.3.2-001", "8.3.2",
+    _merge("CL_ISP", "8.3.3", [_wd(
+        "CL-WITHIN-8.3.2-001", "8.3.3",
         "Retiro Voluntario — ISP Notification 48h (Serious) / 10 Days (Other)",
         "回收通報 — 48h（嚴重）/ 10天（其他）", "回収通報 — 48時間(重大)/10日(その他)",
         _FE, _FZ, _FJ,
@@ -11755,8 +11681,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         ["ISP recall notification / ISP回收通報"], 0.78)])
 
     # ── CN_NMPA ───────────────────────────────────────────────────────────
-    _merge("CN_NMPA", "7.3.6", [_wd(
-        "CN-WITHIN-7.3.6-001", "7.3.6",
+    _merge("CN_NMPA", "7.3.7", [_wd(
+        "CN-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evaluation — Mandatory for Class II/III (NMPA)",
         "臨床評估 — Class II/III 強制（NMPA）", "臨床評価 — Class II/III必須(NMPA)",
         _CE, _CZ, _CJ,
@@ -11809,8 +11735,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "INVIMA: Director Técnico (INVIMA-registered professional) required.",
         "local_authority_specific", "major",
         ["Director Técnico appointment / 技術主任任命"], 0.80)])
-    _merge("CO_INVIMA", "7.3.6", [_wd(
-        "CO-WITHIN-7.3.6-001", "7.3.6",
+    _merge("CO_INVIMA", "7.3.7", [_wd(
+        "CO-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class III/IV (INVIMA)",
         "臨床證據 — Class III/IV 強制（INVIMA）", "臨床エビデンス — Class III/IV必須(INVIMA)",
         _CE, _CZ, _CJ,
@@ -11822,8 +11748,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "INVIMA: clinical evidence required for Class III/IV registration.",
         "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.78)])
-    _merge("CO_INVIMA", "7.5.9.2", [_wd(
-        "CO-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("CO_INVIMA", "7.5.8", [_wd(
+        "CO-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (Voluntary IMDRF)",
         "UDI — 無國家強制（自願）", "UDI — 国内義務化なし",
         _UE, _UZ, _UJ,
@@ -11847,8 +11773,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "INVIMA: PMS system required including complaint handling and AE monitoring.",
         "local_authority_specific", "major",
         ["PMS plan / PMS計畫"], 0.78)])
-    _merge("CO_INVIMA", "8.3.2", [_wd(
-        "CO-WITHIN-8.3.2-001", "8.3.2",
+    _merge("CO_INVIMA", "8.3.3", [_wd(
+        "CO-WITHIN-8.3.2-001", "8.3.3",
         "Recall — INVIMA Notification Within 10 Days",
         "回收通報 — 10天內通報 INVIMA", "リコール — 10日以内INVIMA通知",
         _FE, _FZ, _FJ,
@@ -11874,8 +11800,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "EDA Egypt: Authorized Representative with relevant qualifications required for foreign manufacturers.",
         "en", "", "local_authority_specific", "major",
         ["EDA AR registration / EDA授權代表登記"], 0.78)])
-    _merge("EG_EDA", "7.3.6", [_wd(
-        "EG-WITHIN-7.3.6-001", "7.3.6",
+    _merge("EG_EDA", "7.3.7", [_wd(
+        "EG-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Data — Required for Class C/D Registration (EDA)",
         "臨床資料 — Class C/D 登記強制（EDA）", "臨床データ — Class C/D登録必須(EDA)",
         _CE, _CZ, _CJ,
@@ -11886,8 +11812,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "EDA Egypt: clinical data required for Class C/D; IMDRF reference authority approvals accepted.",
         "en", "", "scope_extension", "critical",
         ["Clinical Evaluation Report / 臨床評估報告"], 0.75)])
-    _merge("EG_EDA", "7.5.9.2", [_wd(
-        "EG-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("EG_EDA", "7.5.8", [_wd(
+        "EG-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (EDA Accepts IMDRF UDI)",
         "UDI — 無國家強制（EDA 接受 IMDRF UDI）", "UDI — 国内義務化なし(EDAはIMDRF UDI受け入れ)",
         _UE, _UZ, _UJ,
@@ -11910,8 +11836,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "EDA Egypt: PMS system required including complaint monitoring and periodic safety reviews.",
         "en", "", "local_authority_specific", "major",
         ["PMS plan / PMS計畫"], 0.72)])
-    _merge("EG_EDA", "8.3.2", [_wd(
-        "EG-WITHIN-8.3.2-001", "8.3.2",
+    _merge("EG_EDA", "8.3.3", [_wd(
+        "EG-WITHIN-8.3.2-001", "8.3.3",
         "Recall Notification — EDA Notification Required",
         "回收通報 — 強制通報 EDA", "リコール通報 — EDA通知必須",
         _FE, _FZ, _FJ,
@@ -11952,8 +11878,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
          "Trend reporting per Art. 88 / Art.88趨勢報告"], 0.98)])
 
     # ── HC (Canada) ───────────────────────────────────────────────────────
-    _merge("HC", "4.2.4", [_wd(
-        "HC-WITHIN-4.2.4-001", "4.2.4",
+    _merge("HC", "4.2.5", [_wd(
+        "HC-WITHIN-4.2.4-001", "4.2.5",
         "Record Retention — 2 Years Post-Manufacture / Device Life (SOR/98-282 s.57)",
         "記錄保存 — 製造後2年或器材壽命（SOR/98-282 s.57）", "記録保持 — 製造後2年または機器寿命(SOR/98-282 s.57)",
         _RE, _RZ, _RJ,
@@ -11976,8 +11902,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "MDR SOR/98-282: designated QMS management representative required.",
         "en", "", "local_authority_specific", "major",
         ["Management representative designation / 管理代表指定文件"], 0.85)])
-    _merge("HC", "7.3.6", [_wd(
-        "HC-WITHIN-7.3.6-001", "7.3.6",
+    _merge("HC", "7.3.7", [_wd(
+        "HC-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Mandatory for Class III/IV (SOR/98-282 s.32-33)",
         "臨床證據 — Class III/IV 強制（SOR/98-282 s.32-33）", "臨床エビデンス — Class III/IV必須(s.32-33)",
         _CE, _CZ, _CJ,
@@ -12001,8 +11927,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "critical",
         ["Bilingual (EN/FR) device label / 雙語器材標籤",
          "Bilingual IFU / 雙語使用說明書"], 0.92)])
-    _merge("HC", "7.5.9.2", [_wd(
-        "HC-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("HC", "7.5.8", [_wd(
+        "HC-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Voluntary (No National Mandate; IMDRF Alignment Recommended)",
         "UDI — 自願性（無國家強制；建議 IMDRF 對齊）", "UDI — 任意(国内義務化なし；IMDRF整合推奨)",
         _UE, _UZ, _UJ,
@@ -12054,8 +11980,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "id", "BPOM Indonesia: Penanggung Jawab Teknis with relevant qualifications registered with BPOM required.",
         "local_authority_specific", "major",
         ["Penanggung Jawab Teknis appointment / 技術負責人任命"], 0.80)])
-    _merge("ID_BPOM", "7.3.6", [_wd(
-        "ID-WITHIN-7.3.6-001", "7.3.6",
+    _merge("ID_BPOM", "7.3.7", [_wd(
+        "ID-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (BPOM)",
         "臨床證據 — Class C/D 強制（BPOM）", "臨床エビデンス — Class C/D必須(BPOM)",
         _CE, _CZ, _CJ,
@@ -12067,8 +11993,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "id", "BPOM Indonesia: clinical data required for Class C/D; IMDRF reference approvals accepted.",
         "scope_extension", "critical",
         ["Clinical data package / 臨床資料包"], 0.78)])
-    _merge("ID_BPOM", "7.5.9.2", [_wd(
-        "ID-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("ID_BPOM", "7.5.8", [_wd(
+        "ID-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (Voluntary BPOM)",
         "UDI — 無國家強制（自願 BPOM）", "UDI — 国内義務化なし(BPOM)",
         _UE, _UZ, _UJ,
@@ -12092,8 +12018,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "id", "BPOM Indonesia: systematic post-market monitoring including complaint collection and AE reporting required.",
         "local_authority_specific", "major",
         ["PMS documentation / PMS文件"], 0.78)])
-    _merge("ID_BPOM", "8.3.2", [_wd(
-        "ID-WITHIN-8.3.2-001", "8.3.2",
+    _merge("ID_BPOM", "8.3.3", [_wd(
+        "ID-WITHIN-8.3.2-001", "8.3.3",
         "Penarikan Produk — BPOM Notification Required",
         "產品回收 — 強制通報 BPOM", "製品回収 — BPOM通知必須",
         _FE, _FZ, _FJ,
@@ -12120,8 +12046,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Israeli MOH: IAR with relevant technical qualifications registered with MOH required.",
         "en", "", "local_authority_specific", "major",
         ["IAR appointment documentation / IAR任命文件"], 0.82)])
-    _merge("IL_AMAR", "7.3.6", [_wd(
-        "IL-WITHIN-7.3.6-001", "7.3.6",
+    _merge("IL_AMAR", "7.3.7", [_wd(
+        "IL-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — CER Required per EU MDR/MEDDEV 2.7/1",
         "臨床證據 — EU MDR/MEDDEV 2.7/1 CER 強制", "臨床エビデンス — EU MDR/MEDDEV 2.7/1 CER必須",
         _CE, _CZ, _CJ,
@@ -12146,8 +12072,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "critical",
         ["Hebrew device label / 希伯來語器材標籤",
          "Hebrew IFU / 希伯來語使用說明書"], 0.85)])
-    _merge("IL_AMAR", "7.5.9.2", [_wd(
-        "IL-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("IL_AMAR", "7.5.8", [_wd(
+        "IL-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — EU MDR Equivalent (EUDAMED Recognized)",
         "UDI — EU MDR 等同（EUDAMED 認可）", "UDI — EU MDR相当(EUDAMED認定)",
         _UE, _UZ, _UJ,
@@ -12186,8 +12112,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["Quality Manager appointment / 品質負責人任命",
          "Qualification evidence / 資格證明（學歷+2年經驗）"], 0.85)])
-    _merge("IN_CDSCO", "7.3.6", [_wd(
-        "IN-WITHIN-7.3.6-001", "7.3.6",
+    _merge("IN_CDSCO", "7.3.7", [_wd(
+        "IN-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Investigation — Mandatory for Class C/D (MDR 2017 Rule 21)",
         "臨床調查 — Class C/D 強制（MDR 2017 Rule 21）", "臨床調査 — Class C/D必須(Rule 21)",
         _CE, _CZ, _CJ,
@@ -12211,8 +12137,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "MDR 2017 Rule 14: English labeling mandatory; local Indian languages may be included.",
         "en", "", "local_authority_specific", "major",
         ["English device label meeting Schedule I / 符合Schedule I之英語器材標籤"], 0.85)])
-    _merge("IN_CDSCO", "7.5.9.2", [_wd(
-        "IN-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("IN_CDSCO", "7.5.8", [_wd(
+        "IN-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Mandatory (MDR 2017 Amendment 2021; CDSCO Portal)",
         "UDI — 強制（MDR 2017 修正案2021；CDSCO 入口）", "UDI — 義務化(MDR 2017改正2021；CDSCOポータル)",
         _UE, _UZ, _UJ,
@@ -12239,8 +12165,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
          "Annual PMS report (Class C/D) / 年度PMS報告（Class C/D）"], 0.85)])
 
     # ── KR_MFDS ───────────────────────────────────────────────────────────
-    _merge("KR_MFDS", "7.3.6", [_wd(
-        "KR-WITHIN-7.3.6-001", "7.3.6",
+    _merge("KR_MFDS", "7.3.7", [_wd(
+        "KR-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required Class III/IV (의료기기법 §10)",
         "臨床試驗/文獻 — Class III/IV 強制", "臨床試験/文献 — Class III/IV必須",
         _CE, _CZ, _CJ,
@@ -12294,8 +12220,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "COFEPRIS: Responsable Sanitario (licensed professional) required.",
         "local_authority_specific", "critical",
         ["Responsable Sanitario appointment / 衛生負責人任命"], 0.85)])
-    _merge("MX_COFEPRIS", "7.3.6", [_wd(
-        "MX-WITHIN-7.3.6-001", "7.3.6",
+    _merge("MX_COFEPRIS", "7.3.7", [_wd(
+        "MX-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class III (NOM-241-SSA1-2021)",
         "臨床證據 — Class III 強制（NOM-241-SSA1-2021）", "臨床エビデンス — Class III必須",
         _CE, _CZ, _CJ,
@@ -12307,8 +12233,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "COFEPRIS: clinical evidence required for Class III; FDA/EU reference approvals accepted.",
         "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.82)])
-    _merge("MX_COFEPRIS", "7.5.9.2", [_wd(
-        "MX-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("MX_COFEPRIS", "7.5.8", [_wd(
+        "MX-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — NOM Update in Progress (Voluntary FDA/IMDRF)",
         "UDI — NOM 更新中（自願 FDA/IMDRF）", "UDI — NOM更新中(自発的FDA/IMDRF)",
         _UE, _UZ, _UJ,
@@ -12332,8 +12258,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "es", "COFEPRIS: PMS system required; annual PMS review.",
         "local_authority_specific", "major",
         ["PMS plan / PMS計畫"], 0.82)])
-    _merge("MX_COFEPRIS", "8.3.2", [_wd(
-        "MX-WITHIN-8.3.2-001", "8.3.2",
+    _merge("MX_COFEPRIS", "8.3.3", [_wd(
+        "MX-WITHIN-8.3.2-001", "8.3.3",
         "Recall — COFEPRIS 24h (Serious) / 72h (Other)",
         "回收通報 — 24小時（嚴重）/ 72小時（其他）", "リコール — 24時間(重大)/72時間(その他)",
         _FE, _FZ, _FJ,
@@ -12359,8 +12285,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Medical Device Act 2012: Person Responsible with relevant qualifications registered with MDA required.",
         "en", "", "local_authority_specific", "major",
         ["Person Responsible registration with MDA / MDA負責人登記"], 0.82)])
-    _merge("MY_MDA", "7.3.6", [_wd(
-        "MY-WITHIN-7.3.6-001", "7.3.6",
+    _merge("MY_MDA", "7.3.7", [_wd(
+        "MY-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (MDA)",
         "臨床證據 — Class C/D 強制（MDA）", "臨床エビデンス — Class C/D必須(MDA)",
         _CE, _CZ, _CJ,
@@ -12371,8 +12297,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "MDA Malaysia: clinical evidence required for Class C/D; reference approvals accepted.",
         "en", "", "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.80)])
-    _merge("MY_MDA", "7.5.9.2", [_wd(
-        "MY-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("MY_MDA", "7.5.8", [_wd(
+        "MY-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — National Medical Device Registry (NMDR) Required",
         "UDI — 國家醫療器材登記（NMDR）登記", "UDI — NMDR登録必要",
         _UE, _UZ, _UJ,
@@ -12396,8 +12322,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["PMS plan / PMS計畫",
          "Annual PMS summary (Class C/D) / 年度PMS摘要（Class C/D）"], 0.80)])
-    _merge("MY_MDA", "8.3.2", [_wd(
-        "MY-WITHIN-8.3.2-001", "8.3.2",
+    _merge("MY_MDA", "8.3.3", [_wd(
+        "MY-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 24 Hours to MDA (Medical Device Act 2012)",
         "回收通報 — 24小時內通報 MDA", "リコール — 24時間以内MDA通知",
         _FE, _FZ, _FJ,
@@ -12423,8 +12349,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "NZ Medsafe: no statutory QM role; ISO 13485 Cl. 6.2 competency via WAND registration.",
         "en", "", "local_authority_specific", "minor",
         ["ISO 13485 competency evidence / ISO 13485能力證明"], 0.75)])
-    _merge("NZ_MEDSAFE", "7.3.6", [_wd(
-        "NZ-WITHIN-7.3.6-001", "7.3.6",
+    _merge("NZ_MEDSAFE", "7.3.7", [_wd(
+        "NZ-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class III/IV (WAND / TTMRA)",
         "臨床證據 — Class III/IV 強制（WAND / TTMRA）", "臨床エビデンス — Class III/IV必須(WAND/TTMRA)",
         _CE, _CZ, _CJ,
@@ -12448,8 +12374,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Medsafe NZ: English labeling mandatory; WAND requires English-language submission.",
         "en", "", "local_authority_specific", "major",
         ["English device label / 英語器材標籤"], 0.80)])
-    _merge("NZ_MEDSAFE", "7.5.9.2", [_wd(
-        "NZ-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("NZ_MEDSAFE", "7.5.8", [_wd(
+        "NZ-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (TTMRA TGA Alignment)",
         "UDI — 無國家強制（TTMRA TGA 對齊）", "UDI — 国内義務化なし(TTMRA TGA整合)",
         _UE, _UZ, _UJ,
@@ -12472,8 +12398,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Medsafe NZ: PMS program required; report to Medsafe when safety concerns arise.",
         "en", "", "local_authority_specific", "major",
         ["PMS program documentation / PMS計畫文件"], 0.78)])
-    _merge("NZ_MEDSAFE", "8.3.2", [_wd(
-        "NZ-WITHIN-8.3.2-001", "8.3.2",
+    _merge("NZ_MEDSAFE", "8.3.3", [_wd(
+        "NZ-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 24h (Serious) / 3 Working Days (Other) to Medsafe",
         "回收通報 — 24h（嚴重）/ 3個工作日（其他）", "リコール — 24時間(重大)/3営業日(その他)Medsafe",
         _FE, _FZ, _FJ,
@@ -12498,8 +12424,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "RA 9711: qualified person registered with Philippine FDA required; Authorized Agent for foreign manufacturers.",
         "en", "", "local_authority_specific", "major",
         ["Philippine FDA registration / 菲律賓FDA登記"], 0.80)])
-    _merge("PH_FDA", "7.3.6", [_wd(
-        "PH-WITHIN-7.3.6-001", "7.3.6",
+    _merge("PH_FDA", "7.3.7", [_wd(
+        "PH-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (RA 9711)",
         "臨床證據 — Class C/D 強制（RA 9711）", "臨床エビデンス — Class C/D必須(RA 9711)",
         _CE, _CZ, _CJ,
@@ -12522,8 +12448,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Philippine FDA: English and/or Filipino labeling required.",
         "en", "", "local_authority_specific", "major",
         ["English/Filipino device label / 英語/菲律賓語器材標籤"], 0.78)])
-    _merge("PH_FDA", "7.5.9.2", [_wd(
-        "PH-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("PH_FDA", "7.5.8", [_wd(
+        "PH-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (ASEAN AMDD Planned)",
         "UDI — 無國家強制（ASEAN AMDD 規劃中）", "UDI — 国内義務化なし(ASEAN AMDD計画中)",
         _UE, _UZ, _UJ,
@@ -12546,8 +12472,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Philippine FDA: PMS system required including complaint monitoring and AE reporting.",
         "en", "", "local_authority_specific", "major",
         ["PMS system documentation / PMS系統文件"], 0.78)])
-    _merge("PH_FDA", "8.3.2", [_wd(
-        "PH-WITHIN-8.3.2-001", "8.3.2",
+    _merge("PH_FDA", "8.3.3", [_wd(
+        "PH-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 3 Working Days to Philippine FDA",
         "回收通報 — 3個工作日內通報菲律賓 FDA", "リコール — 3営業日以内Philippine FDA通知",
         _FE, _FZ, _FJ,
@@ -12560,8 +12486,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         ["FDA recall notification within 3 days / 3天FDA通報"], 0.78)])
 
     # ── PMDA ──────────────────────────────────────────────────────────────
-    _merge("PMDA", "4.2.4", [_wd(
-        "JP-WITHIN-4.2.4-001", "4.2.4",
+    _merge("PMDA", "4.2.5", [_wd(
+        "JP-WITHIN-4.2.4-001", "4.2.5",
         "Record Retention — 5 Years Min (15 Years Implantables) (QMS省令 §63)",
         "記錄保存 — 最少5年（植入物15年）（QMS省令第63條）", "記録保持 — 最低5年(植込み型15年)(QMS省令§63)",
         _RE, _RZ, _RJ,
@@ -12573,8 +12499,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "ja", "Japan PMDA: quality records retained 5 years; MHLW-designated implantables 15 years.",
         "stricter_timeline", "major",
         ["Record retention schedule / 記錄保存時程"], 0.92)])
-    _merge("PMDA", "7.5.9.2", [_wd(
-        "JP-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("PMDA", "7.5.8", [_wd(
+        "JP-WITHIN-7.5.9.2-001", "7.5.8",
         "JGMD UDI — Mandatory from 2021 (Class III/IV) / 2022 (Class II)",
         "JGMD UDI — 2021年起強制（Class III/IV）/ 2022年（Class II）", "JGMD UDI — 2021年から必須(Class III/IV)/2022年(Class II)",
         _UE, _UZ, _UJ,
@@ -12602,8 +12528,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
          "Annual AE summary / 年度不良事件摘要"], 0.92)])
 
     # ── QMSR ──────────────────────────────────────────────────────────────
-    _merge("QMSR", "4.2.4", [_wd(
-        "QMSR-WITHIN-4.2.4-001", "4.2.4",
+    _merge("QMSR", "4.2.5", [_wd(
+        "QMSR-WITHIN-4.2.4-001", "4.2.5",
         "Record Retention — 2 Years from Distribution / Device Life (21 CFR 820.180)",
         "記錄保存 — 發行後2年或器材壽命（21 CFR 820.180）", "記録保持 — 市販後2年または機器寿命(21 CFR 820.180)",
         _RE, _RZ, _RJ,
@@ -12626,8 +12552,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "21 CFR 820.20: management representative with defined authority for QMS establishment designated by management.",
         "en", "", "local_authority_specific", "major",
         ["Management representative designation / 管理代表指定（品質政策/組織圖）"], 0.92)])
-    _merge("QMSR", "7.3.6", [_wd(
-        "QMSR-WITHIN-7.3.6-001", "7.3.6",
+    _merge("QMSR", "7.3.7", [_wd(
+        "QMSR-WITHIN-7.3.6-001", "7.3.7",
         "510(k) / PMA Clinical Evidence — IDE and Clinical Data Required for PMA",
         "510(k)/PMA 臨床證據 — PMA 需要 IDE 和臨床資料", "510(k)/PMA臨床エビデンス — PMAにはIDEと臨床データ必要",
         _CE, _CZ, _CJ,
@@ -12693,8 +12619,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "ru", "Russia RF Resolution 1416: Quality Director with relevant education required.",
         "local_authority_specific", "major",
         ["Quality Director appointment / 品質主任任命"], 0.82)])
-    _merge("RU_ROSZDRAVNADZOR", "7.3.6", [_wd(
-        "RU-WITHIN-7.3.6-001", "7.3.6",
+    _merge("RU_ROSZDRAVNADZOR", "7.3.7", [_wd(
+        "RU-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required Class 2a+ (RF Resolution No. 1416)",
         "臨床證據 — Class 2a+ 強制（RF決議第1416號）", "臨床エビデンス — Class 2a+必須(RF決議No.1416)",
         _CE, _CZ, _CJ,
@@ -12706,8 +12632,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "ru", "Russia RF Resolution 1416: clinical evidence required for Class 2a+.",
         "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.80)])
-    _merge("RU_ROSZDRAVNADZOR", "7.5.9.2", [_wd(
-        "RU-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("RU_ROSZDRAVNADZOR", "7.5.8", [_wd(
+        "RU-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Mandatory for Implantables (RF Resolution No. 1416)",
         "UDI — 植入物強制（RF決議第1416號）", "UDI — 植込み型必須(RF決議No.1416)",
         _UE, _UZ, _UJ,
@@ -12732,8 +12658,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "ru", "Russia RF Resolution 1416: post-market monitoring required; annual PMS summary to Roszdravnadzor.",
         "local_authority_specific", "major",
         ["Annual PMS summary to Roszdravnadzor / 年度PMS摘要提交"], 0.80)])
-    _merge("RU_ROSZDRAVNADZOR", "8.3.2", [_wd(
-        "RU-WITHIN-8.3.2-001", "8.3.2",
+    _merge("RU_ROSZDRAVNADZOR", "8.3.3", [_wd(
+        "RU-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 3 Working Days to Roszdravnadzor (RF Resolution No. 1416)",
         "回收通報 — 3個工作日內通報 Roszdravnadzor", "リコール — 3営業日以内Roszdravnadzor通知",
         _FE, _FZ, _FJ,
@@ -12760,8 +12686,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["SAR appointment documentation / SAR任命文件",
          "SFDA SAR registration / SFDA SAR登記"], 0.85)])
-    _merge("SA_SFDA", "7.3.6", [_wd(
-        "SA-WITHIN-7.3.6-001", "7.3.6",
+    _merge("SA_SFDA", "7.3.7", [_wd(
+        "SA-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (SFDA MDTR)",
         "臨床證據 — Class C/D 強制（SFDA MDTR）", "臨床エビデンス — Class C/D必須(SFDA MDTR)",
         _CE, _CZ, _CJ,
@@ -12772,8 +12698,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "SFDA MDTR: clinical evidence required for Class C/D; IMDRF reference approvals accepted.",
         "en", "", "scope_extension", "critical",
         ["Clinical Evaluation Report / 臨床評估報告"], 0.85)])
-    _merge("SA_SFDA", "7.5.9.2", [_wd(
-        "SA-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("SA_SFDA", "7.5.8", [_wd(
+        "SA-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — SFDA eServices Platform Registration Required",
         "UDI — 需在 SFDA 電子服務平台登記", "UDI — SFDAプラットフォーム登録必要",
         _UE, _UZ, _UJ,
@@ -12797,8 +12723,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["PMS plan / PMS計畫",
          "Annual PMS report (Class C/D) / 年度PMS報告（Class C/D）"], 0.82)])
-    _merge("SA_SFDA", "8.3.2", [_wd(
-        "SA-WITHIN-8.3.2-001", "8.3.2",
+    _merge("SA_SFDA", "8.3.3", [_wd(
+        "SA-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 24h (Class A) / 3 Days (Class B) / 10 Days (Class C) to SFDA",
         "回收通報 — 24小時（A類）/ 3天（B類）/ 10天（C類）通報 SFDA", "リコール — 24時間(A)/3日(B)/10日(C)",
         _FE, _FZ, _FJ,
@@ -12824,8 +12750,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["PR registration with HSA / HSA負責人登記",
          "Local agent appointment / 本地代理人任命（境外製造業者）"], 0.85)])
-    _merge("SG_HSA", "7.3.6", [_wd(
-        "SG-WITHIN-7.3.6-001", "7.3.6",
+    _merge("SG_HSA", "7.3.7", [_wd(
+        "SG-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (HSA / PRL Pathway)",
         "臨床證據 — Class C/D 強制（HSA / PRL 途徑）", "臨床エビデンス — Class C/D必須(HSA/PRL)",
         _CE, _CZ, _CJ,
@@ -12849,8 +12775,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "HSA: English labeling mandatory; mandatory elements per HSA guidelines.",
         "en", "", "local_authority_specific", "major",
         ["English device label meeting HSA requirements / 符合HSA要求之英語標籤"], 0.85)])
-    _merge("SG_HSA", "7.5.9.2", [_wd(
-        "SG-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("SG_HSA", "7.5.8", [_wd(
+        "SG-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — HSA PRL Number + Voluntary IMDRF Alignment",
         "UDI — HSA PRL 號碼 + 自願 IMDRF 對齊", "UDI — HSA PRL番号+自発的IMDRF整合",
         _UE, _UZ, _UJ,
@@ -12876,8 +12802,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
          "Vigilance program documentation / 警戒計畫文件"], 0.85)])
 
     # ── TFDA ──────────────────────────────────────────────────────────────
-    _merge("TFDA", "4.2.4", [_wd(
-        "TW-WITHIN-4.2.4-001", "4.2.4",
+    _merge("TFDA", "4.2.5", [_wd(
+        "TW-WITHIN-4.2.4-001", "4.2.5",
         "Record Retention — 5 Years (Class II/III) / 3 Years (Class I) (醫療器材管理法 Art. 36)",
         "記錄保存 — 5年（Class II/III）/ 3年（Class I）", "記録保持 — 5年(Class II/III)/3年(Class I)",
         _RE, _RZ, _RJ,
@@ -12903,8 +12829,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "local_authority_specific", "critical",
         ["技術主任任命文件 / Technical Director appointment",
          "資格證明 / Qualification evidence (degree + 4 years)"], 0.92)])
-    _merge("TFDA", "7.3.6", [_wd(
-        "TW-WITHIN-7.3.6-001", "7.3.6",
+    _merge("TFDA", "7.3.7", [_wd(
+        "TW-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Trial Data / CER — Required (醫療器材管理法 Art. 26)",
         "臨床試驗資料/CER — 強制（醫療器材管理法第26條）", "臨床試験データ/CER — 必須(Art.26)",
         _CE, _CZ, _CJ,
@@ -12931,8 +12857,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "local_authority_specific", "critical",
         ["繁體中文器材標籤 / Traditional Chinese device label",
          "繁體中文使用說明書 / Traditional Chinese IFU"], 0.92)])
-    _merge("TFDA", "7.5.9.2", [_wd(
-        "TW-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("TFDA", "7.5.8", [_wd(
+        "TW-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Mandatory Class III from 2024 (醫療器材管理法)",
         "UDI — 2024年起 Class III 強制", "UDI — 2024年からClass III必須",
         _UE, _UZ, _UJ,
@@ -12987,8 +12913,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "TGA: Australian Sponsor registered with TGA required for all marketed devices.",
         "en", "", "local_authority_specific", "major",
         ["Australian Sponsor registration with TGA / TGA澳洲贊助商登記"], 0.88)])
-    _merge("TGA", "7.3.6", [_wd(
-        "AU-WITHIN-7.3.6-001", "7.3.6",
+    _merge("TGA", "7.3.7", [_wd(
+        "AU-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Mandatory for ARTG Inclusion (TG(MD)R Sch.1 Pt.1 Cl.7)",
         "臨床證據 — ARTG 納入強制（TG(MD)R Sch.1 Pt.1 Cl.7）", "臨床エビデンス — ARTG収載必須",
         _CE, _CZ, _CJ,
@@ -13052,8 +12978,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Thai FDA: Scientific Officer with relevant degree licensed by Thai FDA required.",
         "en", "", "local_authority_specific", "major",
         ["Scientific Officer license / 科學官員執照"], 0.82)])
-    _merge("TH_FDA", "7.3.6", [_wd(
-        "TH-WITHIN-7.3.6-001", "7.3.6",
+    _merge("TH_FDA", "7.3.7", [_wd(
+        "TH-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class 3 (Thai FDA / ASEAN MDD)",
         "臨床證據 — Class 3 強制（泰國 FDA / ASEAN MDD）", "臨床エビデンス — Class 3必須(タイFDA/ASEAN MDD)",
         _CE, _CZ, _CJ,
@@ -13064,8 +12990,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Thai FDA: clinical evidence required for Class 3; IMDRF reference approvals accepted under ASEAN framework.",
         "en", "", "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.80)])
-    _merge("TH_FDA", "7.5.9.2", [_wd(
-        "TH-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("TH_FDA", "7.5.8", [_wd(
+        "TH-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (ASEAN AMDD Planned)",
         "UDI — 無國家強制（ASEAN AMDD 規劃中）", "UDI — 国内義務化なし(ASEAN AMDD計画中)",
         _UE, _UZ, _UJ,
@@ -13088,8 +13014,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "Thai FDA: PMS system required including complaint/AE monitoring; safety signals reported.",
         "en", "", "local_authority_specific", "major",
         ["PMS system documentation / PMS文件"], 0.78)])
-    _merge("TH_FDA", "8.3.2", [_wd(
-        "TH-WITHIN-8.3.2-001", "8.3.2",
+    _merge("TH_FDA", "8.3.3", [_wd(
+        "TH-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 7 Days to Thai FDA",
         "回收通報 — 7天內通報泰國 FDA", "リコール — 7日以内タイFDA通知",
         _FE, _FZ, _FJ,
@@ -13116,8 +13042,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "local_authority_specific", "critical",
         ["TR-REP appointment / TR-REP任命文件",
          "TITCK TR-REP registration / TITCK TR-REP登記"], 0.85)])
-    _merge("TR_TITCK", "7.3.6", [_wd(
-        "TR-WITHIN-7.3.6-001", "7.3.6",
+    _merge("TR_TITCK", "7.3.7", [_wd(
+        "TR-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evaluation — EU MDR-Equivalent (Tıbbi Cihaz Yönetmeliği)",
         "臨床評估 — EU MDR 等同", "臨床評価 — EU MDR相当",
         _CE, _CZ, _CJ,
@@ -13130,8 +13056,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "scope_extension", "critical",
         ["Clinical Evaluation Report (CER) / 臨床評估報告",
          "PMCF plan (Class III) / PMCF計畫（Class III）"], 0.85)])
-    _merge("TR_TITCK", "7.5.9.2", [_wd(
-        "TR-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("TR_TITCK", "7.5.8", [_wd(
+        "TR-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — EU MDR-Equivalent (Tıbbi Cihaz Yönetmeliği / TITCK)",
         "UDI — EU MDR 等同（TITCK）", "UDI — EU MDR相当(TITCK)",
         _UE, _UZ, _UJ,
@@ -13157,8 +13083,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "tr", "Turkish MDR: annual PSUR and PMCF for Class III; periodic PSUR for IIa/IIb.",
         "local_authority_specific", "critical",
         ["PSUR / PMCF plan / PSUR/PMCF計畫"], 0.85)])
-    _merge("TR_TITCK", "8.3.2", [_wd(
-        "TR-WITHIN-8.3.2-001", "8.3.2",
+    _merge("TR_TITCK", "8.3.3", [_wd(
+        "TR-WITHIN-8.3.2-001", "8.3.3",
         "FSCA — 15 Days to TITCK (EU MDR-Equivalent)",
         "FSCA 通知 — 15天內通報 TITCK（EU MDR 等同）", "FSCA通知 — 15日以内TITCK通報(EU MDR相当)",
         _FE, _FZ, _FJ,
@@ -13185,8 +13111,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "critical",
         ["UK Responsible Person MHRA registration / MHRA英國負責人登記",
          "RP qualification evidence / RP資格證明"], 0.90)])
-    _merge("UK_MHRA", "7.3.6", [_wd(
-        "UK-WITHIN-7.3.6-001", "7.3.6",
+    _merge("UK_MHRA", "7.3.7", [_wd(
+        "UK-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evaluation — CER per MEDDEV 2.7/1 Rev.4 (UK MDR 2002)",
         "臨床評估 — MEDDEV 2.7/1 Rev.4 CER（UK MDR 2002）", "臨床評価 — MEDDEV 2.7/1 Rev.4 CER(UK MDR 2002)",
         _CE, _CZ, _CJ,
@@ -13239,8 +13165,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "vi", "Vietnam MOH: Technical Director (Giám đốc kỹ thuật) with relevant degree licensed by MOH required.",
         "local_authority_specific", "major",
         ["Technical Director license / 技術主任執照"], 0.82)])
-    _merge("VN_MOH", "7.3.6", [_wd(
-        "VN-WITHIN-7.3.6-001", "7.3.6",
+    _merge("VN_MOH", "7.3.7", [_wd(
+        "VN-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (Circular 14/2022)",
         "臨床證據 — Class C/D 強制（第14/2022號通知）", "臨床エビデンス — Class C/D必須(Circular 14/2022)",
         _CE, _CZ, _CJ,
@@ -13252,8 +13178,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "vi", "Vietnam MOH: clinical evidence required for Class C/D; IMDRF reference approvals accepted.",
         "scope_extension", "critical",
         ["Clinical evidence package / 臨床證據包"], 0.80)])
-    _merge("VN_MOH", "7.5.9.2", [_wd(
-        "VN-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("VN_MOH", "7.5.8", [_wd(
+        "VN-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (ASEAN AMDD Planned)",
         "UDI — 無國家強制（ASEAN AMDD 規劃中）", "UDI — 国内義務化なし(ASEAN AMDD計画中)",
         _UE, _UZ, _UJ,
@@ -13278,8 +13204,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "local_authority_specific", "major",
         ["PMS plan / PMS計畫",
          "Annual PMS review / 年度PMS審查"], 0.80)])
-    _merge("VN_MOH", "8.3.2", [_wd(
-        "VN-WITHIN-8.3.2-001", "8.3.2",
+    _merge("VN_MOH", "8.3.3", [_wd(
+        "VN-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 5 Working Days to Vietnam MOH",
         "回收通報 — 5個工作日內通報越南衛生部", "リコール — 5営業日以内ベトナム保健省通知",
         _FE, _FZ, _FJ,
@@ -13306,8 +13232,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["Responsible Person designation / 負責人指定",
          "SAHPRA registration / SAHPRA登記"], 0.78)])
-    _merge("ZA_SAHPRA", "7.3.6", [_wd(
-        "ZA-WITHIN-7.3.6-001", "7.3.6",
+    _merge("ZA_SAHPRA", "7.3.7", [_wd(
+        "ZA-WITHIN-7.3.6-001", "7.3.7",
         "Clinical Evidence — Required for Class C/D (SAHPRA)",
         "臨床證據 — Class C/D 強制（SAHPRA）", "臨床エビデンス — Class C/D必須(SAHPRA)",
         _CE, _CZ, _CJ,
@@ -13331,8 +13257,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "SAHPRA: English labeling mandatory; SAHPRA registration number on label required.",
         "en", "", "local_authority_specific", "major",
         ["English label with SAHPRA number / 含SAHPRA號碼之英語標籤"], 0.78)])
-    _merge("ZA_SAHPRA", "7.5.9.2", [_wd(
-        "ZA-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("ZA_SAHPRA", "7.5.8", [_wd(
+        "ZA-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — No National Mandate (Voluntary IMDRF)",
         "UDI — 無國家強制（自願 IMDRF）", "UDI — 国内義務化なし(自発的IMDRF)",
         _UE, _UZ, _UJ,
@@ -13356,8 +13282,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "en", "", "local_authority_specific", "major",
         ["PMS plan / PMS計畫",
          "Complaint and AE records / 投訴及不良事件記錄"], 0.75)])
-    _merge("ZA_SAHPRA", "8.3.2", [_wd(
-        "ZA-WITHIN-8.3.2-001", "8.3.2",
+    _merge("ZA_SAHPRA", "8.3.3", [_wd(
+        "ZA-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 2 Working Days (Serious) / 10 Working Days (Other) to SAHPRA",
         "回收通報 — 2個工作日（嚴重）/ 10個工作日（其他）通報 SAHPRA", "リコール — 2営業日(重大)/10営業日(その他)SAHPRA",
         _FE, _FZ, _FJ,
@@ -13370,10 +13296,10 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         ["SAHPRA recall notification / SAHPRA回收通報",
          "FSN distribution / FSN發布"], 0.75)])
 
-    # ── Supplemental: ANVISA/HC/PMDA/TGA 8.3.2 + TGA 7.5.9.2 ────────────
+    # ── Supplemental: ANVISA/HC/PMDA/TGA 8.3.3 + TGA 7.5.8 ────────────
     # These clauses are absent from the profiles' iso_mapped; _merge() creates stubs.
-    _merge("ANVISA", "8.3.2", [_wd(
-        "ANVISA-WITHIN-8.3.2-001", "8.3.2",
+    _merge("ANVISA", "8.3.3", [_wd(
+        "ANVISA-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 48h (Serious) / 72h (Other) (RDC 665/2022)",
         "回收通報 — 48小時（嚴重）/ 72小時（其他）", "リコール — 48時間(重大)/72時間(その他)",
         _FE, _FZ, _FJ,
@@ -13385,8 +13311,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "pt", "ANVISA RDC 665/2022: recall notification within 48h (serious) or 72h (non-serious).",
         "stricter_timeline", "critical",
         ["ANVISA recall notification / ANVISA回收通報"], 0.88)])
-    _merge("HC", "8.3.2", [_wd(
-        "HC-WITHIN-8.3.2-001", "8.3.2",
+    _merge("HC", "8.3.3", [_wd(
+        "HC-WITHIN-8.3.2-001", "8.3.3",
         "Recall Reporting — 10 Days to Health Canada (MDR SOR/98-282 s.64)",
         "回收報告 — 10天內通報 Health Canada", "リコール — 10日以内Health Canada報告",
         _FE, _FZ, _FJ,
@@ -13397,8 +13323,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "MDR SOR/98-282 s.64: mandatory recall information reported to Health Canada within 10 calendar days.",
         "en", "", "stricter_timeline", "critical",
         ["Health Canada recall report within 10 days / 10天Health Canada回收報告"], 0.88)])
-    _merge("PMDA", "8.3.2", [_wd(
-        "JP-WITHIN-8.3.2-001", "8.3.2",
+    _merge("PMDA", "8.3.3", [_wd(
+        "JP-WITHIN-8.3.2-001", "8.3.3",
         "FSCA — Immediate / 15-Day PMDA Notification (薬機法 §68の11)",
         "FSCA — 立即 / 15天 PMDA 通報（薬機法第68條の11）", "FSCA — 即時/15日PMDA通報(§68の11)",
         _FE, _FZ, _FJ,
@@ -13410,8 +13336,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "ja", "Japan PMDA: FSCA notification within 24h (urgent) or 15 days (non-urgent).",
         "stricter_timeline", "critical",
         ["PMDA FSCA notification / PMDA FSCA通報"], 0.90)])
-    _merge("TGA", "7.5.9.2", [_wd(
-        "AU-WITHIN-7.5.9.2-001", "7.5.9.2",
+    _merge("TGA", "7.5.8", [_wd(
+        "AU-WITHIN-7.5.9.2-001", "7.5.8",
         "UDI — Mandatory from 2025 (Class III First) (TG(MD)R Amendment)",
         "UDI — 2025年起強制（Class III 優先）", "UDI — 2025年から必須(Class IIIから)(TG(MD)R改正)",
         _UE, _UZ, _UJ,
@@ -13422,8 +13348,8 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
         "TGA: UDI mandatory for Class III from 2025; Class IIb/implantable from 2026; ARTG linked to UDI.",
         "en", "", "additional_form", "major",
         ["ARTG-linked UDI / ARTG連結UDI"], 0.85)])
-    _merge("TGA", "8.3.2", [_wd(
-        "AU-WITHIN-8.3.2-001", "8.3.2",
+    _merge("TGA", "8.3.3", [_wd(
+        "AU-WITHIN-8.3.2-001", "8.3.3",
         "Recall — 48h (Urgent) / 5 Working Days (Other) to TGA",
         "回收通報 — 48小時（緊急）/ 5個工作日（其他）通報 TGA", "リコール — 48時間(緊急)/5営業日(その他)TGA",
         _FE, _FZ, _FJ,
@@ -13440,6 +13366,42 @@ def _inject_extra2_deltas() -> None:  # noqa: C901
 
 
 _inject_extra2_deltas()
+
+
+def _profile_numbering_problems(profiles: dict, check_related: bool = True) -> list[str]:
+    """List clause ids in ``profiles`` that are not ISO 13485:2016 checklist ids.
+
+    Checks iso_mapped keys, ClauseMapping.iso_clause, within-clause delta
+    iso_clause and (optionally) unique requirements' related_iso_clauses.
+    """
+    std = set(ISO_13485_2016_CLAUSES)
+    problems: list[str] = []
+    for pid, prof in profiles.items():
+        for key, m in prof.iso_mapped.items():
+            if key not in std:
+                problems.append(f"{pid}: iso_mapped key {key!r}")
+            if m.iso_clause != key:
+                problems.append(f"{pid}: iso_mapped[{key!r}].iso_clause == {m.iso_clause!r}")
+            for d in m.within_clause_deltas:
+                if d.iso_clause != key:
+                    problems.append(f"{pid}: delta {d.delta_id} iso_clause {d.iso_clause!r} under {key!r}")
+        if check_related:
+            for r in prof.unique_requirements:
+                bad = [c for c in r.related_iso_clauses if c not in std]
+                if bad:
+                    problems.append(f"{pid}: {r.req_id} related_iso_clauses {bad}")
+    return problems
+
+
+# The predefined (code-built) profiles and the code-owned deltas must use
+# ISO 13485:2016 numbering. Crawled profiles are loaded later and are migrated
+# by load_crawled_regulation().
+_predefined_problems = _profile_numbering_problems(PREDEFINED_REGULATIONS)
+if _predefined_problems:
+    raise RuntimeError(
+        "Predefined regulation profiles use clause ids outside ISO 13485:2016 "
+        f"numbering ({CHECKLIST_NUMBERING_VERSION}): " + "; ".join(_predefined_problems[:20])
+    )
 
 
 
@@ -13495,7 +13457,7 @@ def get_profile_id_for_region(region_name: str) -> Optional[str]:
     """Resolve a crawler region name to a RegulationProfile ID.
 
     Checks in order:
-      1. Static mapping (predefined 7 countries)
+      1. Static mapping (32 regions) — only if that profile is registered
       2. Dynamically loaded crawled profiles (by country_name_zh match)
       3. None if no profile exists yet
 
@@ -13505,13 +13467,19 @@ def get_profile_id_for_region(region_name: str) -> Optional[str]:
     Returns:
         Profile ID (e.g., "TFDA", "SG_HSA") or None
     """
-    # 1. Check static mapping first (predefined 7)
-    if region_name in _REGION_TO_PROFILE_STATIC:
-        return _REGION_TO_PROFILE_STATIC[region_name]
+    # 1. Static mapping — but only for a profile that is actually registered.
+    #    Returning the id unconditionally hid a missing profile JSON:
+    #    get_regions_without_profile() reported no gap, so the analysis step
+    #    for that region was skipped and the region silently had no profile.
+    static_id = _REGION_TO_PROFILE_STATIC.get(region_name)
+    if static_id is not None and static_id in PREDEFINED_REGULATIONS:
+        return static_id
 
     # 2. Check dynamically registered profiles (crawled / loaded)
-    #    Match by country_name_zh which contains the region display name
-    for profile_id, profile in PREDEFINED_REGULATIONS.items():
+    #    Match by country_name_zh which contains the region display name.
+    #    Iterate over a copy: the loader / cleanup may change the registry
+    #    from another thread ("dictionary changed size during iteration").
+    for profile_id, profile in list(PREDEFINED_REGULATIONS.items()):
         if profile_id in _REGION_TO_PROFILE_STATIC.values():
             continue  # Skip predefined — already checked
         # Match: region "新加坡 (Singapore)" → profile.country_name_zh "新加坡"
@@ -13756,7 +13724,6 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
             "SOUP",
         ],
         primary_iso_clauses=[
-            "7.3",
             "7.3.1",
             "7.3.2",
             "7.3.3",
@@ -13764,13 +13731,13 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
             "7.3.5",
             "7.3.6",
             "7.3.7",
-            "4.1.6",
+            "4.1",
             "7.5.6",
         ],
         clause_links=[
             StandardClauseLink(
                 standard_clause="Clause 5 (Software development process)",
-                iso_13485_clause="7.3",
+                iso_13485_clause="7.3.1",
                 relationship="implements",
                 description_en="IEC 62304 Clause 5 is the software-specific implementation of ISO 13485 Section 7.3 design and development controls.",
                 description_zh="IEC 62304 第5條是 ISO 13485 第7.3節設計開發控制在軟體領域的具體實作。",
@@ -13791,7 +13758,7 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
             ),
             StandardClauseLink(
                 standard_clause="Clause 8 (Software configuration management)",
-                iso_13485_clause="4.2.3",
+                iso_13485_clause="4.2.4",
                 relationship="supplements",
                 description_en="Software configuration management supplements document control for software artifacts.",
                 description_zh="軟體配置管理補充軟體產出物的文件控制。",
@@ -13813,7 +13780,7 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
                     "軟體測試紀錄 / Software test records",
                 ],
                 "audit_impact": "critical",
-                "iso_clause": "7.3",
+                "iso_clause": "7.3.1",
             },
         ],
     )
@@ -14210,7 +14177,7 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
             "人工耳蜘",
             "神經刺激器",
         ],
-        primary_iso_clauses=["7.3.3", "7.3.6", "7.5.9", "7.5.9.1"],
+        primary_iso_clauses=["7.3.3", "7.3.6", "7.5.9.1", "7.5.9.2"],
         clause_links=[
             StandardClauseLink(
                 standard_clause="Product-specific safety and performance requirements",
@@ -14305,8 +14272,8 @@ def _build_predefined_standards() -> dict[str, SupplementalStandardProfile]:
                 standard_clause="Clinical investigation planning and conduct",
                 iso_13485_clause="7.3.6",
                 relationship="implements",
-                description_en="ISO 14155 defines how to conduct clinical investigations that provide design validation evidence per ISO 13485 7.3.6.",
-                description_zh="ISO 14155 定義如何執行臨床試驗，提供 ISO 13485 7.3.6 設計確認證據。",
+                description_en="ISO 14155 defines how to conduct clinical investigations that provide design validation evidence per ISO 13485 7.3.7.",
+                description_zh="ISO 14155 定義如何執行臨床試驗，提供 ISO 13485 7.3.7 設計確認證據。",
             ),
         ],
         regulatory_references={
@@ -14430,6 +14397,26 @@ def adjust_standard_clause_mapping(
     }
 
 
+def _standard_number_pattern(standard_id: str) -> "re.Pattern[str]":
+    """Regex that finds the full number of ``standard_id`` in a reference or file name.
+
+    ``ISO_14971`` -> "14971", ``IEC_60601_1_2`` -> "60601-1-2" (parts may be
+    written with "-", "_" or " ").  The match must not touch another digit or a
+    letter after it, so "IEC 60601-1-2:2014", "ISO 10993-5" (a part of the
+    series) and "iso14971.pdf" match, but "ISO 13485:2016" no longer selects
+    IEC_60601_1_2: the old test used only the LAST "_" part of the id ("2") as
+    a bare substring, so any text containing the digit 2 selected it.
+
+    Decision for the 60601 family: ``IEC_60601`` (the general standard
+    IEC 60601-1) is selected by any 60601 reference, including the collateral
+    60601-1-2 and particular 60601-2-x standards, because those are only applied
+    together with the general standard; ``IEC_60601_1_2`` (EMC) needs its own
+    full number.
+    """
+    parts = [re.escape(p) for p in standard_id.split("_")[1:]]
+    return re.compile(r"(?<!\d)" + r"[-_ ]".join(parts) + r"(?![0-9A-Za-z])")
+
+
 def get_applicable_standards(
     product_profile: ProductProfile,
 ) -> list[SupplementalStandardProfile]:
@@ -14462,28 +14449,15 @@ def get_applicable_standards(
             applicable.append(std)
             continue
 
-        # Check uploaded files (most reliable signal)
-        for uploaded_file in product_profile.uploaded_standard_files:
-            uploaded_lower = uploaded_file.lower()
-            if std.standard_id.lower().replace("_", " ") in uploaded_lower:
-                applicable.append(std)
-                break
-            # Check by standard number (e.g., "14971" in filename)
-            std_num = std.standard_id.split("_")[-1]
-            if std_num in uploaded_lower:
-                applicable.append(std)
-                break
+        number = _standard_number_pattern(std.standard_id)
+        # Check uploaded files (most reliable signal), then the standard
+        # references detected in documents, then the product characteristics.
+        if any(number.search(f or "") for f in product_profile.uploaded_standard_files):
+            applicable.append(std)
+        elif any(number.search(r or "") for r in product_profile.detected_standard_refs):
+            applicable.append(std)
         else:
-            # Check detected standard references from documents
-            for ref in product_profile.detected_standard_refs:
-                ref_lower = ref.lower()
-                std_num = std.standard_id.split("_")[-1]
-                if std_num in ref_lower:
-                    applicable.append(std)
-                    break
-            else:
-                # Check product characteristics against keywords
-                _check_product_keywords(std, product_profile, applicable)
+            _check_product_keywords(std, product_profile, applicable)
 
     # Sort by category for display consistency
     applicable.sort(key=lambda s: s.category.value)
@@ -14828,6 +14802,97 @@ CRAWLED_REGULATIONS_DIR = os.path.join(
     os.path.dirname(__file__), "..", "regulations"
 )
 
+# Stamp written into every profile JSON saved by this module (contract shared
+# with src/analysis/regulation_profile_migration.py: PROFILE_NUMBERING_KEY).
+# A profile JSON WITHOUT this stamp uses the legacy (pre-2026-12) checklist ids
+# and is migrated in memory when loaded; a stamped file is never migrated again.
+_PROFILE_NUMBERING_KEY = "checklist_numbering"
+
+# Provenance keys written by regulation_profile_migration.migrate_profile_dict.
+# Carried through load -> save so the record of the renumbering is not lost.
+_MAPPING_PROVENANCE_KEYS = ("legacy_iso_clause", "merged_from", "added_by_renumbering")
+_DELTA_PROVENANCE_KEYS = ("legacy_iso_clause",)
+_UR_PROVENANCE_KEYS = ("legacy_related_iso_clauses",)
+
+_LEADING_CLAUSE_ID = re.compile(r"\s*(\d+(?:\.\d+)*)")
+
+
+def _normalise_related_iso_clauses(
+    values, numbering: Optional[str] = CHECKLIST_NUMBERING_VERSION,
+) -> list[str]:
+    """Turn stored ``related_iso_clauses`` values into checklist leaf ids.
+
+    get_overlap_analysis() and generate_cross_exam_questions() find a unique
+    requirement with ``leaf_id in req.related_iso_clauses``; stored values such
+    as "5.4 Management Responsibility", a parent "7.3" or a sub-paragraph
+    "5.2.2" never equal a leaf id, so those requirements reached no row.
+
+    - trailing text is stripped ("5.4 Management Responsibility" -> "5.4");
+    - ``numbering`` empty/None means the value is in the legacy numbering and is
+      translated with checklist_key_for() first;
+    - a leaf id is kept; a parent id becomes its leaf children in checklist
+      order ("7.3" -> 7.3.1 … 7.3.10); a sub-paragraph of a leaf becomes that
+      leaf ("4.1.5" -> "4.1": its text is part of clause 4.1);
+    - anything else ("9.2", free text) is dropped and logged at DEBUG;
+    - duplicates are removed, order is kept.
+    """
+    if isinstance(values, str):
+        values = [values]
+    elif not isinstance(values, (list, tuple)):
+        values = []
+    result: list[str] = []
+    for raw in values:
+        match = _LEADING_CLAUSE_ID.match(raw) if isinstance(raw, str) else None
+        cid = checklist_key_for(match.group(1), numbering) if match else ""
+        if cid in ISO_13485_2016_CLAUSES:
+            leaves = [cid]
+        else:
+            leaves = [c for c in ISO_13485_2016_CLAUSES if cid and c.startswith(cid + ".")]
+            ancestor = cid
+            while not leaves and "." in ancestor:
+                ancestor = ancestor.rsplit(".", 1)[0]
+                if ancestor in ISO_13485_2016_CLAUSES:
+                    leaves = [ancestor]
+        if not leaves:
+            _logger.debug("related_iso_clauses value %r is not an ISO 13485:2016 clause; dropped", raw)
+        for leaf in leaves:
+            if leaf not in result:
+                result.append(leaf)
+    return result
+
+
+def _migrate_profile_numbering(data: dict, source: str = "") -> dict:
+    """Return ``data`` with its clause ids in ISO 13485:2016 numbering.
+
+    Stored profiles written before the 2026-12 renumbering are keyed by the
+    legacy checklist ids (``iso_mapped["4.2.3"]`` = document control …).
+    Deployed sites still have such files, so they are migrated IN MEMORY on
+    load via ``regulation_profile_migration.migrate_profile_dict`` (pure,
+    idempotent; the file on disk is not rewritten here).  If that module is
+    unavailable the profile is loaded unmigrated with a warning (graceful
+    degradation).  A profile stamped with an unknown numbering raises
+    ``ValueError`` — guessing would put findings under the wrong clauses.
+    """
+    try:
+        from src.analysis.regulation_profile_migration import migrate_profile_dict
+    except ImportError as exc:
+        _logger.warning(
+            "regulation_profile_migration unavailable (%s); profile %s loaded "
+            "WITHOUT legacy clause-id migration", exc, source or "<dict>",
+        )
+        return data
+    try:
+        migrated, changed = migrate_profile_dict(data)
+    except ValueError as exc:
+        _logger.warning("Regulation profile %s not loaded: %s", source or "<dict>", exc)
+        raise
+    if changed:
+        _logger.info(
+            "Regulation profile %s: legacy checklist clause ids migrated in memory to %s",
+            source or "<dict>", CHECKLIST_NUMBERING_VERSION,
+        )
+    return migrated
+
 
 def backup_predefined_profile(profile_id: str) -> Optional[str]:
     """Backup a predefined profile to data/regulations/backups/ before overwriting.
@@ -14836,6 +14901,10 @@ def backup_predefined_profile(profile_id: str) -> Optional[str]:
     day do not overwrite each other.
 
     Returns the backup file path, or None if the profile is not on disk.
+
+    The backup is a byte copy and is deliberately NOT stamped with the checklist
+    numbering: it must keep whatever numbering the source file had, so that a
+    legacy file restored later is still recognised (no stamp) and migrated.
     """
     src_path = os.path.join(CRAWLED_REGULATIONS_DIR, f"{profile_id}.json")
     if not os.path.exists(src_path):
@@ -14888,6 +14957,12 @@ def restore_predefined_profile(
 
     Returns:
         dict with keys: 'success' (bool), 'profile_id', 'restored_from', 'message'.
+
+    The restore is a byte copy of the backup: its ``checklist_numbering`` stamp
+    (or the absence of one, for a legacy backup) is preserved, so the restored
+    file is migrated on load exactly when it needs to be.  Only the file is
+    restored; the in-memory registry picks it up at the next
+    load_all_crawled_regulations() (the app runs it before every analysis).
     """
     import shutil as _shutil
     backup_dir = os.path.join(CRAWLED_REGULATIONS_DIR, "backups")
@@ -14945,8 +15020,10 @@ def merge_profiles(
     or None if incoming is too poor to improve the base.
 
     Merge strategy:
-      - Per clause: keep mapping with higher confidence; allow high-confidence
-        dynamic override when incoming confidence > 1.3 × base confidence.
+      - Per clause: the base (hand-written) mapping stays unless the incoming
+        one is a real mapping whose confidence is more than 0.10 higher; an
+        incoming real mapping fills a base "na"; a clause that was never
+        judged ("not_analyzed") never replaces a judgement.
       - unique_requirements: union, deduplicated by first 40 chars of title_en.
       - regulation_id: always use base.regulation_id (predefined ID).
       - source: "merged"
@@ -14962,13 +15039,17 @@ def merge_profiles(
         static_build_date: YYYYMMDD date of the static profile's last manual build.
                            Laws with modified_date > this are flagged as amended.
     """
+    # "Mapped" = a real judgement.  NOT_ANALYZED (a failed LLM batch, or the
+    # 7.3.1 placeholder of the 2026-12 renumbering) is no judgement: counting it
+    # let a crawl whose every batch failed pass this gate as "67/67 mapped".
+    _unjudged = (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)
     base_non_na = sum(
         1 for m in base.iso_mapped.values()
-        if m.status != MappingStatus.NOT_APPLICABLE
+        if m.status not in _unjudged
     )
     incoming_non_na = sum(
         1 for m in incoming.iso_mapped.values()
-        if m.status != MappingStatus.NOT_APPLICABLE
+        if m.status not in _unjudged
     )
     # Reject incoming if below quality threshold relative to base
     if base_non_na > 0 and incoming_non_na < quality_threshold * base_non_na:
@@ -14989,7 +15070,12 @@ def merge_profiles(
             if mod_date and static_build_date and mod_date > static_build_date:
                 amended_laws[pcode] = mod_date
 
-    needs_reanalysis = bool(amended_laws)
+    # Flags already set on either profile are kept (as merge_profiles_unconditional
+    # does); law_metadata can only add to them.  Rebuilding them from
+    # law_metadata alone silently cleared a deprecation / re-analysis flag of the base.
+    needs_reanalysis = bool(amended_laws) or base.needs_reanalysis or incoming.needs_reanalysis
+    deprecated_warning = deprecated_warning or base.deprecated_warning or incoming.deprecated_warning
+    amended_laws = {**base.amended_laws, **incoming.amended_laws, **amended_laws}
 
     # ── Clause-level merge ────────────────────────────────────────────────────
     # Static profiles are hand-crafted and reliable; give them a 0.10
@@ -14998,7 +15084,9 @@ def merge_profiles(
     _STATIC_BONUS = 0.10
 
     merged_iso_mapped: dict = {}
-    all_clause_ids = set(base.iso_mapped.keys()) | set(incoming.iso_mapped.keys())
+    # Ordered union, base first: a set made the order of the merged mapping
+    # (and of everything exported from it) depend on PYTHONHASHSEED.
+    all_clause_ids = list(dict.fromkeys([*base.iso_mapped, *incoming.iso_mapped]))
     for cid in all_clause_ids:
         base_m = base.iso_mapped.get(cid)
         inc_m  = incoming.iso_mapped.get(cid)
@@ -15008,14 +15096,31 @@ def merge_profiles(
         elif inc_m is None:
             merged_iso_mapped[cid] = base_m
         else:
-            base_score = (0 if base_m.status == MappingStatus.NOT_APPLICABLE else 1) + base_m.confidence
-            inc_score  = (0 if inc_m.status  == MappingStatus.NOT_APPLICABLE else 1) + inc_m.confidence
+            # A clause that was never judged ("not_analyzed") carries no
+            # information: it must not outrank a real judgement.  Scored like
+            # a real mapping it beat every base "na" entry whose confidence
+            # was below 1.0 and replaced the judgement by "not analysed".
+            _unjudged = (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)
+            base_score = (0 if base_m.status in _unjudged else 1) + base_m.confidence
+            inc_score  = (0 if inc_m.status  in _unjudged else 1) + inc_m.confidence
+            if base_m.status == MappingStatus.NOT_ANALYZED:
+                base_score = -1.0  # anything, even "na", is better than no judgement
+            if inc_m.status == MappingStatus.NOT_ANALYZED:
+                inc_score = -1.0
 
             # Apply stability bonus to static: dynamic wins only when it is
-            # materially more confident AND not marking the clause as N/A.
-            if (inc_m.status != MappingStatus.NOT_APPLICABLE
+            # materially more confident AND is a real mapping (not N/A, not
+            # "not analysed").
+            if (inc_m.status not in _unjudged
                     and inc_m.confidence > base_m.confidence + _STATIC_BONUS):
                 merged_iso_mapped[cid] = inc_m
+            elif (inc_m.status not in _unjudged
+                    and base_m.status not in _unjudged):
+                # Both are real mappings and the crawl is not materially more
+                # confident: the hand-written entry stays.  Without this
+                # branch the score comparison below let the crawl win on ANY
+                # higher confidence, so the bonus above never had an effect.
+                merged_iso_mapped[cid] = base_m
             else:
                 merged_iso_mapped[cid] = base_m if base_score >= inc_score else inc_m
 
@@ -15028,11 +15133,26 @@ def merge_profiles(
             seen_titles.add(key)
             merged_reqs.append(req)
 
+    # The merged profile gets its own copies: sharing the ClauseMapping /
+    # UniqueRequirement objects meant that a later in-place edit of the merged
+    # profile (e.g. a delta injection) also changed the base profile.
+    merged_iso_mapped = copy.deepcopy(merged_iso_mapped)
+    merged_reqs = copy.deepcopy(merged_reqs)
+
     merged_non_na = sum(
         1 for m in merged_iso_mapped.values()
-        if m.status != MappingStatus.NOT_APPLICABLE
+        if m.status not in _unjudged
     )
-    merged_quality = "ok" if merged_non_na >= 15 else "low"
+    merged_not_analyzed = sum(
+        1 for m in merged_iso_mapped.values()
+        if m.status == MappingStatus.NOT_ANALYZED
+    )
+    # More than half of the clauses never analysed → low, whatever the count.
+    merged_quality = (
+        "ok"
+        if merged_non_na >= 15 and merged_not_analyzed * 2 <= len(merged_iso_mapped)
+        else "low"
+    )
 
     return RegulationProfile(
         regulation_id=base.regulation_id,
@@ -15065,7 +15185,8 @@ def merge_profiles_unconditional(
     even when clause-level content from incoming is too low quality to use.
 
     Merge strategy:
-      - Clause mappings: base wins EXCEPT when base has "na" and incoming has real content
+      - Clause mappings: base wins EXCEPT when base has "na" (or "not_analyzed", e.g. the
+        2026-12 renumbering placeholder for 7.3.1) and incoming has real content
       - unique_requirements: union, deduped by first 40 chars of title_en
       - source_url: combine both (| separated if different)
       - regulation_id / name: always use base
@@ -15073,7 +15194,9 @@ def merge_profiles_unconditional(
     """
     # Clause merge: base takes priority, incoming fills gaps
     merged_iso_mapped: dict = {}
-    all_clause_ids = set(base.iso_mapped.keys()) | set(incoming.iso_mapped.keys())
+    # Ordered union, base first: a set made the order of the merged mapping
+    # (and of everything exported from it) depend on PYTHONHASHSEED.
+    all_clause_ids = list(dict.fromkeys([*base.iso_mapped, *incoming.iso_mapped]))
     for cid in all_clause_ids:
         base_m = base.iso_mapped.get(cid)
         inc_m = incoming.iso_mapped.get(cid)
@@ -15081,7 +15204,8 @@ def merge_profiles_unconditional(
             merged_iso_mapped[cid] = inc_m
         elif inc_m is None:
             merged_iso_mapped[cid] = base_m
-        elif base_m.status == MappingStatus.NOT_APPLICABLE and inc_m.status != MappingStatus.NOT_APPLICABLE:
+        elif (base_m.status in (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)
+              and inc_m.status not in (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)):
             merged_iso_mapped[cid] = inc_m  # incoming fills a gap
         else:
             merged_iso_mapped[cid] = base_m  # base always wins otherwise
@@ -15095,16 +15219,30 @@ def merge_profiles_unconditional(
             seen_titles.add(key)
             merged_reqs.append(req)
 
+    # Own copies, as in merge_profiles(): no object is shared with base / incoming.
+    merged_iso_mapped = copy.deepcopy(merged_iso_mapped)
+    merged_reqs = copy.deepcopy(merged_reqs)
+
     # source_url: combine
     merged_url = base.source_url or ""
     if incoming.source_url and incoming.source_url not in merged_url:
         merged_url = f"{merged_url} | {incoming.source_url}" if merged_url else incoming.source_url
 
+    # Same "mapped" rule as merge_profiles: NOT_ANALYZED is no judgement.
+    _unjudged = (MappingStatus.NOT_APPLICABLE, MappingStatus.NOT_ANALYZED)
     merged_non_na = sum(
         1 for m in merged_iso_mapped.values()
-        if m.status != MappingStatus.NOT_APPLICABLE
+        if m.status not in _unjudged
     )
-    merged_quality = "ok" if merged_non_na >= 15 else "low"
+    merged_not_analyzed = sum(
+        1 for m in merged_iso_mapped.values()
+        if m.status == MappingStatus.NOT_ANALYZED
+    )
+    merged_quality = (
+        "ok"
+        if merged_non_na >= 15 and merged_not_analyzed * 2 <= len(merged_iso_mapped)
+        else "low"
+    )
 
     return RegulationProfile(
         regulation_id=base.regulation_id,
@@ -15139,6 +15277,12 @@ def save_crawled_regulation(profile: RegulationProfile, as_id: Optional[str] = N
     save_id = as_id if as_id else profile.regulation_id
     os.makedirs(CRAWLED_REGULATIONS_DIR, exist_ok=True)
     filepath = os.path.join(CRAWLED_REGULATIONS_DIR, f"{save_id}.json")
+
+    # Unique requirements are written with checklist leaf ids only (LLM output
+    # carries headings such as "7.3" or "5.4 Management Responsibility"); the
+    # in-memory objects get the same ids so the registry and the file agree.
+    for r in profile.unique_requirements:
+        r.related_iso_clauses = _normalise_related_iso_clauses(r.related_iso_clauses)
 
     data = {
         "regulation_id": save_id,
@@ -15186,9 +15330,11 @@ def save_crawled_regulation(profile: RegulationProfile, as_id: Optional[str] = N
                         "audit_impact": d.audit_impact,
                         "expected_evidence": d.expected_evidence,
                         "confidence": d.confidence,
+                        **d.provenance,
                     }
                     for d in m.within_clause_deltas
                 ],
+                **m.provenance,
             }
             for clause_id, m in profile.iso_mapped.items()
         },
@@ -15215,6 +15361,7 @@ def save_crawled_regulation(profile: RegulationProfile, as_id: Optional[str] = N
                 "semantic_note": r.semantic_note,
                 "is_within_clause_delta": r.is_within_clause_delta,
                 "within_clause_delta_vs_iso": r.within_clause_delta_vs_iso,
+                **r.provenance,
             }
             for r in profile.unique_requirements
         ],
@@ -15222,13 +15369,32 @@ def save_crawled_regulation(profile: RegulationProfile, as_id: Optional[str] = N
         "needs_reanalysis":   profile.needs_reanalysis,
         "deprecated_warning": profile.deprecated_warning,
         "amended_laws":       profile.amended_laws,
+        # In-memory profiles are always in ISO 13485:2016 numbering (builders
+        # use it, loaded files are migrated), so the file is stamped and will
+        # never be migrated a second time.
+        _PROFILE_NUMBERING_KEY: CHECKLIST_NUMBERING_VERSION,
     }
+    non_2016 = [cid for cid in profile.iso_mapped if cid not in ISO_13485_2016_CLAUSES]
+    if non_2016:
+        _logger.warning(
+            "save_crawled_regulation(%s): iso_mapped has ids that are not ISO 13485:2016 clauses: %s",
+            save_id, non_2016,
+        )
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    from pathlib import Path as _Path
+    from src.utils.safe_io import atomic_write_json
 
-    # Register in memory under the saved ID (may differ from profile.regulation_id when as_id is used)
-    PREDEFINED_REGULATIONS[save_id] = profile
+    # Write + register under the registry lock so that a concurrent rebuild
+    # (load_all_crawled_regulations) either sees the new file or runs after
+    # the registration — it can never drop the just-saved profile again.
+    with _REGISTRY_LOCK:
+        atomic_write_json(_Path(filepath), data, ensure_ascii=False, indent=2)
+
+        # Register in memory under the saved ID (may differ from profile.regulation_id
+        # when as_id is used).  Incremental update: the profile is registered as
+        # given (no merge with a code-built profile, no static injection); the
+        # next load_all_crawled_regulations() re-derives the full registry from disk.
+        PREDEFINED_REGULATIONS[save_id] = profile
     return filepath
 
 
@@ -15236,9 +15402,28 @@ def load_crawled_regulation(filepath: str) -> RegulationProfile:
     """Load a crawled regulation profile from JSON file.
 
     Returns RegulationProfile and also registers it in memory.
+
+    Files written before the 2026-12 renumbering (no ``checklist_numbering``
+    stamp) are migrated to ISO 13485:2016 clause ids in memory first.
+
+    Incremental update: the file's profile is registered as it is (no merge
+    into a code-built profile, no static injection); load_all_crawled_regulations()
+    rebuilds the complete, consistent registry.
     """
+    profile = _read_crawled_regulation(filepath)
+    with _REGISTRY_LOCK:
+        PREDEFINED_REGULATIONS[profile.regulation_id] = profile
+    return profile
+
+
+def _read_crawled_regulation(filepath: str) -> RegulationProfile:
+    """Parse one profile JSON into a RegulationProfile WITHOUT registering it."""
     with open(filepath, "r", encoding="utf-8") as f:
         data = json.load(f)
+    # Before the migration stamps it: an un-stamped file uses the legacy
+    # numbering, which also applies to its related_iso_clauses (see below).
+    legacy_numbering = isinstance(data, dict) and uses_legacy_numbering(data.get(_PROFILE_NUMBERING_KEY))
+    data = _migrate_profile_numbering(data, filepath)
 
     iso_mapped = {}
     for clause_id, m in data.get("iso_mapped", {}).items():
@@ -15276,13 +15461,25 @@ def load_crawled_regulation(filepath: str) -> RegulationProfile:
                     audit_impact=d.get("audit_impact", "major"),
                     expected_evidence=d.get("expected_evidence", []),
                     confidence=d.get("confidence", 0.5),
+                    provenance={k: d[k] for k in _DELTA_PROVENANCE_KEYS if k in d},
                 )
                 for d in m.get("within_clause_deltas", [])
             ],
+            provenance={k: m[k] for k in _MAPPING_PROVENANCE_KEYS if k in m},
         )
 
     unique_reqs = []
     for r in data.get("unique_requirements", []):
+        # Leaf ids only.  A legacy file is normalised from its ORIGINAL values
+        # in the legacy numbering: the migration does not translate an id with
+        # trailing text ("4.2.3 Document control"), and stripping the text after
+        # the migration would read it as 2016 "4.2.3" (medical device file).
+        if legacy_numbering:
+            related = _normalise_related_iso_clauses(
+                r.get("legacy_related_iso_clauses", r["related_iso_clauses"]), None
+            )
+        else:
+            related = _normalise_related_iso_clauses(r["related_iso_clauses"])
         unique_reqs.append(
             UniqueRequirement(
                 req_id=r["req_id"],
@@ -15291,7 +15488,7 @@ def load_crawled_regulation(filepath: str) -> RegulationProfile:
                 title_zh=r["title_zh"],
                 requirement_en=r["requirement_en"],
                 requirement_zh=r["requirement_zh"],
-                related_iso_clauses=r["related_iso_clauses"],
+                related_iso_clauses=related,
                 audit_impact=r["audit_impact"],
                 audit_question_en=r["audit_question_en"],
                 audit_question_zh=r["audit_question_zh"],
@@ -15306,6 +15503,7 @@ def load_crawled_regulation(filepath: str) -> RegulationProfile:
                 semantic_note=r.get("semantic_note", ""),
                 is_within_clause_delta=r.get("is_within_clause_delta", False),
                 within_clause_delta_vs_iso=r.get("within_clause_delta_vs_iso", ""),
+                provenance={k: r[k] for k in _UR_PROVENANCE_KEYS if k in r},
             )
         )
 
@@ -15327,9 +15525,6 @@ def load_crawled_regulation(filepath: str) -> RegulationProfile:
         deprecated_warning=data.get("deprecated_warning", False),
         amended_laws=data.get("amended_laws", {}),
     )
-
-    # Register in memory
-    PREDEFINED_REGULATIONS[profile.regulation_id] = profile
     return profile
 
 
@@ -15340,29 +15535,72 @@ def load_all_crawled_regulations() -> int:
     the crawled profile is merged unconditionally to capture supplementary URLs
     and any unique requirements, without overwriting the high-quality predefined data.
 
+    Idempotent: every call rebuilds the whole registry from scratch (see
+    _rebuild_registry()), so calling it again — the app does so before every
+    pipeline run — yields the same registry as the first call at import.
+
     Returns the number of profiles loaded.
     """
-    count = 0
-    if not os.path.isdir(CRAWLED_REGULATIONS_DIR):
-        return count
-    # Snapshot predefined country mapping BEFORE loading any crawled file —
-    # avoids matching against a freshly loaded crawled profile that is now
-    # registered in PREDEFINED_REGULATIONS under its own ID.
-    # We capture both the ISO country code (e.g., "US", "EU") and the English
-    # country name so we can match crawled profiles whose name differs slightly
-    # (e.g., predefined "United States" vs crawled "USA").
-    predefined_by_country: dict[str, tuple[str, str]] = {
-        pid: (pp.country or "", pp.country_name_en or "")
-        for pid, pp in list(PREDEFINED_REGULATIONS.items())
-        if pp.source == "predefined"
-    }
-    for filename in os.listdir(CRAWLED_REGULATIONS_DIR):
-        if filename.endswith(".json"):
+    return _rebuild_registry()
+
+
+def _rebuild_registry() -> int:
+    """Rebuild PREDEFINED_REGULATIONS from the code and the profile files.
+
+    Sequence (the one the module used to run once at import): pristine
+    code-built profiles -> static within-clause deltas -> gap-fill deltas ->
+    every profile JSON (a file for a code-built country is merged into that
+    profile and its stand-alone entry dropped; a file saved under a code-built
+    id replaces that profile) -> gap-fill and static deltas again (now also for
+    crawled profiles) -> static unique requirements -> related_iso_clauses
+    normalised to checklist leaf ids.
+
+    WHY a full rebuild: the loader used to work on the live registry.  After
+    the first call the code-built profiles had source "merged", so a second
+    call merged nothing (seven stand-alone duplicate country profiles), let the
+    JSON files overwrite the merged profiles and lost the static injections,
+    which only ran at import.
+
+    The new registry is built in a separate dict and then applied to
+    PREDEFINED_REGULATIONS in place — the dict object never changes, other
+    modules hold a reference to it: new/changed ids are assigned first, ids
+    that no longer exist are deleted afterwards, so a reader never sees an
+    empty registry.  The whole rebuild runs under _REGISTRY_LOCK.
+
+    Returns the number of profile files loaded.
+    """
+    with _REGISTRY_LOCK:
+        registry: dict[str, RegulationProfile] = copy.deepcopy(_PRISTINE_PREDEFINED)
+        _inject_static_within_clause_deltas(registry)
+        _inject_extra2_deltas(registry)
+
+        # Countries of the code-built profiles, taken BEFORE any file is
+        # loaded.  Both the ISO country code (e.g., "US", "EU") and the English
+        # country name are kept so that a crawled profile whose name differs
+        # slightly (predefined "United States" vs crawled "USA") still matches.
+        predefined_by_country: dict[str, tuple[str, str]] = {
+            pid: (pp.country or "", pp.country_name_en or "")
+            for pid, pp in registry.items()
+        }
+        filenames: list[str] = []
+        if os.path.isdir(CRAWLED_REGULATIONS_DIR):
+            try:
+                # Sorted: the result depends on the order (a file saved under a
+                # code-built id replaces that profile), so make it platform independent.
+                filenames = sorted(
+                    f for f in os.listdir(CRAWLED_REGULATIONS_DIR) if f.endswith(".json")
+                )
+            except OSError:
+                _logger.warning(
+                    "Regulation profile directory %s could not be listed",
+                    CRAWLED_REGULATIONS_DIR, exc_info=True,
+                )
+        count = 0
+        for filename in filenames:
             filepath = os.path.join(CRAWLED_REGULATIONS_DIR, filename)
             try:
-                crawled = load_crawled_regulation(filepath)
-                if crawled is None:
-                    continue
+                crawled = _read_crawled_regulation(filepath)
+                registry[crawled.regulation_id] = crawled
                 count += 1
                 # Check if a predefined profile exists for the same country.
                 # Match by ISO country code first (most reliable), then fall back
@@ -15376,18 +15614,33 @@ def load_all_crawled_regulations() -> int:
                     iso_match = bool(pred_iso) and pred_iso == (crawled.country or "")
                     name_match = bool(pred_country) and pred_country == crawled.country_name_en
                     if iso_match or name_match:
-                        pred_prof = PREDEFINED_REGULATIONS.get(pred_id)
+                        pred_prof = registry.get(pred_id)
                         if pred_prof is not None:
-                            merged = merge_profiles_unconditional(pred_prof, crawled)
-                            PREDEFINED_REGULATIONS[pred_id] = merged
+                            registry[pred_id] = merge_profiles_unconditional(pred_prof, crawled)
                         # Remove the standalone crawled entry so it does not appear as
                         # a separate country column alongside the predefined profile.
                         crawled_id = crawled.regulation_id
-                        if crawled_id in PREDEFINED_REGULATIONS and crawled_id != pred_id:
-                            del PREDEFINED_REGULATIONS[crawled_id]
+                        if crawled_id in registry and crawled_id != pred_id:
+                            del registry[crawled_id]
                         break
             except Exception:
-                pass  # Skip malformed files
+                # One bad file must not stop the others, but a corrupt file or
+                # an unknown numbering stamp must not vanish without a trace.
+                _logger.warning(
+                    "Regulation profile %s could not be loaded; skipped", filepath, exc_info=True,
+                )
+
+        _inject_extra2_deltas(registry)  # gap-fill for crawled profiles
+        _inject_static_within_clause_deltas(registry)
+        _inject_static_unique_requirements(registry)
+        for profile in registry.values():
+            for req in profile.unique_requirements:
+                req.related_iso_clauses = _normalise_related_iso_clauses(req.related_iso_clauses)
+
+        for pid, profile in registry.items():
+            PREDEFINED_REGULATIONS[pid] = profile
+        for pid in [k for k in PREDEFINED_REGULATIONS if k not in registry]:
+            del PREDEFINED_REGULATIONS[pid]
     return count
 
 
@@ -15418,24 +15671,36 @@ def cleanup_non_selected_crawled_profiles(selected_regions: list[str]) -> dict:
     if not os.path.isdir(CRAWLED_REGULATIONS_DIR):
         return {"deleted_count": 0, "deleted_ids": [], "kept_ids": []}
 
-    for filename in os.listdir(CRAWLED_REGULATIONS_DIR):
-        if not filename.endswith(".json"):
-            continue
-        profile_id = filename.replace(".json", "")
-        if profile_id in predefined_ids:
-            kept_ids.append(profile_id)
-            continue
-        if profile_id in selected_profile_ids:
-            kept_ids.append(profile_id)
-            continue
-        filepath = os.path.join(CRAWLED_REGULATIONS_DIR, filename)
-        try:
-            os.remove(filepath)
-        except OSError:
-            continue
-        if profile_id in PREDEFINED_REGULATIONS:
-            del PREDEFINED_REGULATIONS[profile_id]
-        deleted_ids.append(profile_id)
+    # Under the registry lock: a concurrent rebuild must not re-register a
+    # profile whose file is being removed here.
+    with _REGISTRY_LOCK:
+        for filename in os.listdir(CRAWLED_REGULATIONS_DIR):
+            if not filename.endswith(".json"):
+                continue
+            profile_id = filename.replace(".json", "")
+            if profile_id in predefined_ids:
+                kept_ids.append(profile_id)
+                continue
+            if profile_id in selected_profile_ids:
+                kept_ids.append(profile_id)
+                continue
+            filepath = os.path.join(CRAWLED_REGULATIONS_DIR, filename)
+            # Analysed profiles cost LLM runs: keep a copy in backups/ before
+            # deleting, and keep the file if the copy cannot be made.
+            try:
+                backup_any_file(filepath, label="cleanup")
+            except OSError:
+                _logger.warning(
+                    "Profile %s not removed: backup failed", filepath, exc_info=True,
+                )
+                kept_ids.append(profile_id)
+                continue
+            try:
+                os.remove(filepath)
+            except OSError:
+                continue
+            PREDEFINED_REGULATIONS.pop(profile_id, None)
+            deleted_ids.append(profile_id)
 
     return {
         "deleted_count": len(deleted_ids),
@@ -15461,15 +15726,17 @@ def map_unique_to_iso_clause(
     Returns:
         List of ISO 13485 clause IDs that this requirement most likely relates to
     """
-    # Keyword-based mapping (fallback for non-LLM classification)
+    # Keyword-based mapping (fallback for non-LLM classification).
+    # Clause ids use ISO 13485:2016 numbering; the targets were remapped from the
+    # legacy checklist ids in the 2026-12 renumbering (same checklist entries as before).
     keyword_map: dict[str, list[str]] = {
         # Document/record keywords
-        "document control": ["4.2.3"],
-        "文件管制": ["4.2.3"],
-        "record": ["4.2.4", "4.2.5"],
-        "記錄": ["4.2.4", "4.2.5"],
-        "retention": ["4.2.4", "4.2.5"],
-        "保存": ["4.2.4", "4.2.5"],
+        "document control": ["4.2.4"],
+        "文件管制": ["4.2.4"],
+        "record": ["4.2.5", "4.2.3"],
+        "記錄": ["4.2.5", "4.2.3"],
+        "retention": ["4.2.5", "4.2.3"],
+        "保存": ["4.2.5", "4.2.3"],
         # Management keywords
         "management review": ["5.6.1"],
         "管理審查": ["5.6.1"],
@@ -15485,21 +15752,21 @@ def map_unique_to_iso_clause(
         "infrastructure": ["6.3"],
         "設施": ["6.3"],
         # Design keywords
-        "design": ["7.3.1"],
-        "設計": ["7.3.1"],
-        "clinical evaluation": ["7.3.6"],
-        "臨床評估": ["7.3.6"],
-        "validation": ["7.3.6"],
-        "確認": ["7.3.6"],
-        "verification": ["7.3.5"],
-        "驗證": ["7.3.5"],
+        "design": ["7.3.2"],
+        "設計": ["7.3.2"],
+        "clinical evaluation": ["7.3.7"],
+        "臨床評估": ["7.3.7"],
+        "validation": ["7.3.7"],
+        "確認": ["7.3.7"],
+        "verification": ["7.3.6"],
+        "驗證": ["7.3.6"],
         # Production keywords
         "labeling": ["7.5.1", "7.5.8"],
         "標示": ["7.5.1", "7.5.8"],
         "標籤": ["7.5.1", "7.5.8"],
-        "traceability": ["7.5.9"],
-        "追溯": ["7.5.9"],
-        "UDI": ["7.5.9.2"],
+        "traceability": ["7.5.9.1"],
+        "追溯": ["7.5.9.1"],
+        "UDI": ["7.5.8"],
         "sterilization": ["7.5.7"],
         "滅菌": ["7.5.7"],
         "purchasing": ["7.4.1"],
@@ -15523,20 +15790,34 @@ def map_unique_to_iso_clause(
         "corrective": ["8.5.2"],
         "preventive": ["8.5.3"],
         "預防": ["8.5.3"],
-        "nonconform": ["8.3"],
-        "不合格": ["8.3"],
+        "nonconform": ["8.3.1"],
+        "不合格": ["8.3.1"],
         "risk management": ["7.1"],
         "風險管理": ["7.1"],
         "post-market": ["8.2.1"],
         "上市後": ["8.2.1"],
     }
 
+    # Stems that are meant to match any ending ("nonconforming", "nonconformity").
+    stems = {"nonconform"}
+
     text_lower = requirement_text.lower()
     matched_clauses: set[str] = set()
 
     for keyword, clauses in keyword_map.items():
-        if keyword.lower() in text_lower:
-            matched_clauses.update(clauses)
+        kw = keyword.lower()
+        if kw.isascii():
+            # Whole words only (plus a plural "s"): as bare substrings "udi"
+            # matched "audit", "capa" "capability", "design" "designated" and
+            # "record" "recording".  The boundaries are ASCII-only on purpose:
+            # \b treats CJK characters as word characters, so "UDI系統" would
+            # not match.  CJK keywords keep plain substring matching.
+            tail = "" if kw in stems else r"s?(?![a-z0-9])"
+            if not re.search(r"(?<![a-z0-9])" + re.escape(kw) + tail, text_lower):
+                continue
+        elif kw not in text_lower:
+            continue
+        matched_clauses.update(clauses)
 
     if not matched_clauses:
         # Default: return general QMS clause
@@ -15549,27 +15830,9 @@ def map_unique_to_iso_clause(
     )
 
 
-# ============================================================
-# Auto-load crawled regulation profiles at import time
-# ============================================================
-# Must be at END of file because load_all_crawled_regulations()
-# is defined after _init_predefined() and the mapping helpers.
-try:
-    _loaded_crawled = load_all_crawled_regulations()
-    if _loaded_crawled > 0:
-        import logging as _logging
-
-        _logging.getLogger(__name__).info(
-            f"Loaded {_loaded_crawled} crawled regulation profile(s) from disk"
-        )
-except Exception:
-    pass  # Non-critical — predefined profiles still available
-
-_inject_extra2_deltas()  # re-run gap-fill for crawled profiles
-
-# Re-run injection AFTER crawled profiles are loaded so static
-# within_clause_deltas also apply to crawled profile entries.
-_inject_static_within_clause_deltas()
+# The crawled profiles are loaded at the END of the file (after
+# _inject_static_unique_requirements is defined): _rebuild_registry() runs the
+# whole sequence — load, merge and the static injections — in one place.
 
 
 # ============================================================
@@ -15579,12 +15842,13 @@ _inject_static_within_clause_deltas()
 # more non-N/A clauses, it overwrites via load_crawled_regulation().
 # ============================================================
 
-def _inject_static_unique_requirements() -> None:  # noqa: C901
+def _inject_static_unique_requirements(registry: Optional[dict] = None) -> None:  # noqa: C901
     """Inject pre-researched UniqueRequirements into 9 country profiles.
 
     These are known, citable regulatory requirements that exist OUTSIDE
     ISO 13485 scope. Marked source='static_baseline'. Crawled profiles
     override these if they provide richer data.
+    ``registry`` is the profile dict to update (default: PREDEFINED_REGULATIONS).
     """
     from src.analysis.compliance_rules import (
         PREDEFINED_REGULATIONS, UniqueRequirement, MappingMethod, map_unique_to_iso_clause
@@ -15606,7 +15870,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
         )
 
     def _merge_ur(profile_id: str, reqs: list) -> None:
-        profile = PREDEFINED_REGULATIONS.get(profile_id)
+        profile = (PREDEFINED_REGULATIONS if registry is None else registry).get(profile_id)
         if not profile:
             return
         existing_ids = {r.req_id for r in (profile.unique_requirements or [])}
@@ -15625,7 +15889,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "2023年6月30日後在英國上市的醫療器材需要UKCA標誌。除過渡期前上市的裝置外，CE標誌不再被接受。較高風險裝置的UKCA標誌需要英國核准機構評估。",
             "Do devices placed on the UK market carry UKCA marking, and is there a valid UK Approved Body certificate where required?",
             "在英國市場銷售的裝置是否具有UKCA標誌？是否在需要時持有有效的英國核准機構憑證？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["UKCA declaration of conformity / UKCA符合性聲明", "UK Approved Body certificate / 英國核准機構憑證"], 0.90),
         _ur("UK-002", "UK MDR 2002 SI 2002/618 Regulation 41B",
             "UK Responsible Person (UKRP) — Mandatory for Non-UK Manufacturers",
@@ -15678,7 +15942,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "所有醫療器材必須在上市前通過MDMA（醫療器材市場授權）系統在SFDA完成登記。B/C/D類裝置需要完整技術文件審查。",
             "Are all devices marketed in Saudi Arabia registered with SFDA via the MDMA system? Is the registration current and valid?",
             "在沙烏地阿拉伯銷售的所有裝置是否已透過MDMA系統在SFDA完成登記？登記是否當前有效？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["SFDA MDMA registration certificate / SFDA MDMA登記憑證"], 0.85),
     ])
 
@@ -15700,7 +15964,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "醫療器材在進入泰國市場前必須透過e-Submission線上系統向泰國FDA登記。第2類和第3類裝置需要完整技術文件審查。登記與本地代理人掛鉤。",
             "Are all devices marketed in Thailand registered with Thai FDA via e-Submission? Is the registration current and linked to the appointed local agent?",
             "在泰國銷售的所有裝置是否已透過e-Submission向泰國FDA登記？登記是否當前有效並與指定本地代理人掛鉤？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["Thai FDA registration certificate / 泰國FDA登記憑證", "e-Submission confirmation / e-Submission確認"], 0.82),
     ])
 
@@ -15713,7 +15977,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "進入紐西蘭市場的醫療器材必須符合Medsafe的基本原則（相當於EU MDR附件I GSPR）。製造商必須準備引用基本原則的符合性聲明。裝置需在Medsafe WAND資料庫通報。",
             "Is there a Declaration of Conformity referencing Medsafe's Essential Principles? Is the device notified on the WAND database?",
             "是否有引用Medsafe基本原則的符合性聲明？裝置是否已在WAND資料庫通報？",
-            ["4.2.3", "7.3.6"], "critical",
+            ["4.2.4", "7.3.7"], "critical",
             ["Declaration of Conformity / 符合性聲明", "WAND notification confirmation / WAND通報確認"], 0.82),
     ])
 
@@ -15726,7 +15990,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "醫療器材在進入南非市場前必須在SAHPRA登記。未登記裝置只能在特定同情使用的第21條授權下進口。SAHPRA採用與GHTF原則一致的風險分類。",
             "Are all devices marketed in South Africa registered with SAHPRA or authorized under Section 21? Is the registration/authorization current?",
             "在南非銷售的所有裝置是否已在SAHPRA登記或獲得第21條授權？登記/授權是否當前有效？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["SAHPRA registration certificate / SAHPRA登記憑證", "Section 21 authorization (if applicable) / 第21條授權（如適用）"], 0.82),
         _ur("ZA-002", "Medicines and Related Substances Act / SAHPRA",
             "South African Responsible Person / Local Distributor",
@@ -15757,7 +16021,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "製造業者必須在10個日曆日內向Roszdravnadzor通報嚴重不良事件（死亡/危及生命）。其他嚴重不良事件在30個日曆日內通報。透過Roszdravnadzor自動資訊系統提交。",
             "Does the adverse event reporting procedure specify 10-day (death/life-threatening) and 30-day (other serious) reporting timelines to Roszdravnadzor?",
             "不良事件報告程序是否規定向Roszdravnadzor的10天（死亡/危及生命）和30天（其他嚴重）通報時效？",
-            ["8.2.3", "8.3.2"], "critical",
+            ["8.2.3", "8.3.3"], "critical",
             ["Adverse event reporting SOP / 不良事件通報SOP", "Roszdravnadzor submission records / Roszdravnadzor提交記錄"], 0.85),
     ])
 
@@ -15770,7 +16034,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "醫療器材在進入埃及市場前必須向埃及藥品管理局（EDA）登記。境外製造商必須指定本地埃及代理人或配銷商作為登記的負責方。",
             "Are all devices marketed in Egypt registered with EDA? Has a local Egyptian agent been appointed for registration purposes?",
             "在埃及銷售的所有裝置是否已在EDA登記？是否指定本地埃及代理人負責登記？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["EDA registration certificate / EDA登記憑證", "Egyptian agent appointment / 埃及代理人任命"], 0.80),
         _ur("EG-002", "EDA Labeling Requirements / Arabic Language Requirements",
             "Arabic Labeling — Mandatory for Egyptian Market",
@@ -15792,7 +16056,7 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "境外製造商在將醫療器材進口到印度前，必須從CDSCO獲得進口許可（Form MD-9）。申請需要ISO 13485認證、自由銷售憑證、技術文件及指定印度授權代理人。",
             "Does the manufacturer hold a valid CDSCO import license (Form MD-9) for all devices marketed in India? Is the Indian Authorized Agent properly appointed?",
             "製造商是否為在印度銷售的所有裝置持有有效的CDSCO進口許可（Form MD-9）？是否正確指定印度授權代理人？",
-            ["4.2.3", "7.5.11"], "critical",
+            ["4.2.4", "7.5.11"], "critical",
             ["CDSCO Form MD-9 import license / CDSCO Form MD-9進口許可", "Indian Authorized Agent appointment / 印度授權代理人任命"], 0.85),
         _ur("IN-002", "Medical Devices Rules 2017 / CDSCO",
             "Indian Authorized Agent — Mandatory for Foreign Manufacturers",
@@ -15801,9 +16065,22 @@ def _inject_static_unique_requirements() -> None:  # noqa: C901
             "境外製造商必須指定在CDSCO登記的印度授權代理人。代理人負責法規提交、上市後監督、向CDSCO通報不良事件及回收協調。",
             "Has an Indian Authorized Agent been appointed and registered with CDSCO? What are the agent's CDSCO registration details?",
             "是否已指定在CDSCO登記的印度授權代理人？代理人的CDSCO登記詳情是什麼？",
-            ["6.2", "8.2.1", "8.3.2"], "critical",
+            ["6.2", "8.2.1", "8.3.3"], "critical",
             ["Indian Authorized Agent CDSCO registration / 印度授權代理人CDSCO登記"], 0.85),
     ])
 
 
-_inject_static_unique_requirements()
+# ============================================================
+# Build the registry at import time
+# ============================================================
+# Must be at the END of the file: _rebuild_registry() needs every injector.
+# It loads the crawled profiles, merges them into the code-built ones and runs
+# the static injections (deltas, gap-fill, unique requirements) — the same
+# sequence every later load_all_crawled_regulations() call repeats.
+try:
+    _loaded_crawled = load_all_crawled_regulations()
+    if _loaded_crawled > 0:
+        _logger.info("Loaded %d crawled regulation profile(s) from disk", _loaded_crawled)
+except Exception:
+    # Non-critical: the code-built profiles (with their deltas) are still registered.
+    _logger.warning("Crawled regulation profiles could not be loaded at import", exc_info=True)

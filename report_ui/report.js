@@ -16,6 +16,24 @@
 
     const t = (key, params) => window.__i18n ? window.__i18n.t(key, params) : key;
 
+    // Verdict helpers (report_verdicts.js, loaded before this file): the one
+    // place that knows the five verdicts, their labels, icons and badge
+    // classes, and how to count them (compliance rate over assessed rows only).
+    const RV = window.__reportVerdicts;
+    if (!RV) console.error("[report] report_verdicts.js is not loaded — verdict display will fail");
+
+    // t() returns the key itself for a missing translation; tOr() falls back instead.
+    const tOr = (key, params, fallback) => RV.translate(t, key, params, fallback);
+
+    // Pipeline statuses at which auto-polling stops.
+    const TERMINAL_STATUSES = ["completed", "failed"];
+
+    // Chainlit's login page (under the same root path as this page).  It always
+    // returns to the chat after a successful login (Chainlit 2.9.x has no
+    // return-URL parameter), so the session-expired banner opens it in a new
+    // tab and keeps this tab on the report.
+    const LOGIN_URL = (window.location.pathname.split("/api/report")[0] || "") + "/login";
+
     // Region display: stored keys are "Chinese (English)" — show English for non-zh
     const displayRegion = (key) => {
         const lang = (window.__i18n && window.__i18n.lang) || "en-US";
@@ -42,6 +60,9 @@
         fullCompliance: $("fullCompliance"),
         partialCompliance: $("partialCompliance"),
         nonCompliance: $("nonCompliance"),
+        insufficientData: $("insufficientData"),
+        notApplicable: $("notApplicable"),
+        summaryAssessedNote: $("summaryAssessedNote"),
         flaggedCount: $("flaggedCount"),
         tokenUsage: $("tokenUsage"),
         filterDoc: $("filterDoc"),
@@ -333,6 +354,8 @@
         const row = currentRowId ? findRow(currentRowId) : null;
         const contextData = row ? {
             clause_id: row.clause_id,
+            // Key of this clause in today's checklist (differs for pre-2026-12 runs)
+            checklist_clause_id: row.checklist_clause_id || row.clause_id,
             clause_title: row.clause_title,
             current_verdict: row.verdict,
             current_risk: row.risk_level,
@@ -496,11 +519,18 @@
     }
 
     function renderEvidenceEditorItem(index, item) {
-        const foundClass = item.found ? 'found' : 'not-found';
-        const foundIcon = item.found ? (item.is_inadequate ? '⚠️' : '✅') : '❌';
+        // Items the model never judged (analysis_status) are "not analysed",
+        // not "not found" — show them neutrally.
+        const evSt = RV.evidenceStatus(item);
+        const unassessed = evSt === 'not_analyzed' || evSt === 'analysis_failed';
+        const foundClass = item.found ? 'found' : (unassessed ? 'not-found unassessed' : 'not-found');
+        const foundIcon = item.found ? (item.is_inadequate ? '⚠️' : '✅') : (unassessed ? '⬜' : '❌');
+        const statusNote = unassessed
+            ? ` <small>(${escapeHtml(t(evSt === 'not_analyzed' ? 'evidence.notAnalyzed' : 'evidence.analysisFailed'))})</small>`
+            : '';
         return `<div class="evidence-editor-item ${foundClass}" data-index="${index}">
             <div class="evidence-editor-item-header">
-                <span>${foundIcon} ${escapeHtml(item.evidence_name || t('evidence.unnamed'))}</span>
+                <span>${foundIcon} ${escapeHtml(item.evidence_name || t('evidence.unnamed'))}${statusNote}</span>
                 <button class="btn btn-sm btn-danger" onclick="window.__report.deleteEvidenceItem(${index})" title="${t('btn.delete')}">🗑</button>
             </div>
             <div class="evidence-editor-item-controls">
@@ -515,6 +545,8 @@
     function toggleEvidenceFound(index, checked) {
         if (!evidenceEditorData || !evidenceEditorData.items[index]) return;
         evidenceEditorData.items[index].found = checked;
+        // A reviewer has now judged this item: it is no longer "not analysed".
+        delete evidenceEditorData.items[index].analysis_status;
         renderEvidenceEditor();
     }
 
@@ -573,20 +605,22 @@
             if (result.success) {
                 const orig = result.original || {};
                 const proposed = result.proposed || {};
+                // Localised labels; a null risk level ("cannot judge" verdicts) is a dash.
+                const previewCol = (o) => `
+                            <div>${t('detail.gapSeverity')}: ${escapeHtml(o.gap_severity ? tOr('gap.' + o.gap_severity, null, o.gap_severity) : '—')}</div>
+                            <div>${t('detail.riskLevel')}: ${escapeHtml(o.risk_level ? tOr('risk.' + o.risk_level, null, o.risk_level) : '—')}</div>
+                            <div>${t('detail.verdict')}: ${verdictInline(o.verdict)}</div>
+                            ${RV.shouldShowBasis(o.verdict_basis) ? `<div class="verdict-basis-note">${escapeHtml(RV.basisLabel(o.verdict_basis, t, false))}</div>` : ''}`;
                 previewEl.innerHTML = `<h4>📊 ${t('evidence.recalcPreview')}</h4>
                     <div class="evidence-preview-grid">
                         <div class="preview-col">
                             <strong>${t('evidence.original')}</strong>
-                            <div>${t('detail.gapSeverity')}: ${escapeHtml(orig.gap_severity || '—')}</div>
-                            <div>${t('detail.riskLevel')}: ${escapeHtml(orig.risk_level || '—')}</div>
-                            <div>${t('detail.verdict')}: ${escapeHtml(orig.verdict || '—')}</div>
+                            ${previewCol(orig)}
                         </div>
                         <div class="preview-arrow">→</div>
                         <div class="preview-col preview-proposed">
                             <strong>${t('evidence.updated')}</strong>
-                            <div>${t('detail.gapSeverity')}: ${escapeHtml(proposed.gap_severity || '—')}</div>
-                            <div>${t('detail.riskLevel')}: ${escapeHtml(proposed.risk_level || '—')}</div>
-                            <div>${t('detail.verdict')}: ${escapeHtml(proposed.verdict || '—')}</div>
+                            ${previewCol(proposed)}
                         </div>
                     </div>`;
                 previewEl.style.display = 'block';
@@ -753,21 +787,86 @@
     // API Helpers
     // ============================================================
 
+    // ── Authentication (HTTP 401) ──
+    // The report API answers 401 {"detail": "Authentication required"} when
+    // the login session is missing or expired.  Every request of this page goes
+    // through authFetch(), which reports a 401 to handleAuthRequired() — the ONE
+    // place that stops auto-polling and the SSE stream and asks the user to log
+    // in again.  After that, no further request is sent.
+    let authRequired = false;
+
+    function makeAuthError() {
+        const err = new Error(tOr('reportAuth.required', null, 'Authentication required'));
+        err.authRequired = true;
+        err.status = 401;
+        return err;
+    }
+
+    async function authFetch(url, options = {}) {
+        if (authRequired) throw makeAuthError();
+        // Same-origin cookies carry the Chainlit login session.
+        const resp = await fetch(url, { credentials: "same-origin", ...options });
+        if (resp.status === 401) {
+            handleAuthRequired();
+            throw makeAuthError();
+        }
+        return resp;
+    }
+
+    function handleAuthRequired() {
+        if (authRequired) return;
+        authRequired = true;
+        // Stop every background loop that would keep hitting the API.
+        stopAutoPoll();
+        if (sseReconnectTimer) {
+            clearTimeout(sseReconnectTimer);
+            sseReconnectTimer = null;
+        }
+        if (sseSource) {
+            sseSource.close();
+            sseSource = null;
+        }
+        sseConnected = false;
+        updateSSEStatus("", "🔒 " + tOr('reportAuth.required', null, 'Authentication required'));
+        showAuthBanner();
+    }
+
+    function showAuthBanner() {
+        if (document.getElementById("authExpiredBanner")) return;
+        const banner = document.createElement("div");
+        banner.id = "authExpiredBanner";
+        banner.className = "auth-expired-banner";
+        banner.setAttribute("role", "alert");
+        banner.innerHTML = `
+            <span class="auth-expired-msg">${escapeHtml(tOr('reportAuth.sessionExpired', null, 'Your session has expired. Please log in again.'))}</span>
+            <a class="btn btn-sm btn-primary" href="${LOGIN_URL}" target="_blank" rel="noopener">${escapeHtml(tOr('reportAuth.login', null, 'Log in'))}</a>
+            <button type="button" class="btn btn-sm btn-outline" id="authReloadBtn">${escapeHtml(tOr('reportAuth.reload', null, 'Reload report'))}</button>
+            <span class="auth-expired-hint">${escapeHtml(tOr('reportAuth.hint', null, ''))}</span>`;
+        document.body.appendChild(banner);
+        const reloadBtn = document.getElementById("authReloadBtn");
+        if (reloadBtn) reloadBtn.addEventListener("click", () => window.location.reload());
+    }
+
     // apiFetch with retry: network errors (server temporarily unavailable) are
     // retried up to maxRetries times with exponential backoff.
-    // HTTP 4xx errors are NOT retried (bad request / not found).
+    // HTTP 4xx errors are NOT retried (bad request / not found / 401).
+    // Only GET is retried: a POST / PUT / PATCH / DELETE may have done its work
+    // (a daily audit costs model tokens and minutes) before the 5xx came back.
     async function apiFetch(path, options = {}, maxRetries = 3, retryDelay = 2000) {
         const url = `${API_BASE}${path}`;
+        const method = String(options.method || "GET").toUpperCase();
+        if (method !== "GET") maxRetries = 0;
         let lastErr;
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
             try {
-                const resp = await fetch(url, {
+                const resp = await authFetch(url, {
                     headers: { "Content-Type": "application/json", ...options.headers },
                     ...options,
                 });
                 if (!resp.ok) {
                     const errData = await resp.json().catch(() => ({}));
-                    const err = new Error(errData.detail || `HTTP ${resp.status}`);
+                    const err = new Error(errData.detail || errData.error || `HTTP ${resp.status}`);
+                    err.status = resp.status;
                     // 4xx = client error, don't retry
                     if (resp.status >= 400 && resp.status < 500) throw err;
                     // 5xx = server error, retry
@@ -777,7 +876,8 @@
                 }
             } catch (err) {
                 lastErr = err;
-                // Don't retry on 4xx (already thrown above)
+                // Don't retry on 4xx (thrown above, or 401 from authFetch)
+                if (err.authRequired || (err.status >= 400 && err.status < 500)) throw err;
                 if (err.message && err.message.startsWith('HTTP 4')) throw err;
             }
             if (attempt < maxRetries) {
@@ -792,7 +892,7 @@
 
     async function downloadFileFetch(url) {
         try {
-            const resp = await fetch(url);
+            const resp = await authFetch(url);
             const ct = resp.headers.get('Content-Type') || '';
             if (!resp.ok || ct.includes('application/json')) {
                 const errData = await resp.json().catch(() => ({}));
@@ -811,6 +911,7 @@
             document.body.removeChild(a);
             URL.revokeObjectURL(blobUrl);
         } catch (err) {
+            if (err && err.authRequired) return;  // banner already shown
             console.error('Download failed:', url, err);
             showToast(t('toast.downloadFailed', { msg: err.message }), 'error');
         }
@@ -829,6 +930,9 @@
     // ============================================================
 
     function showToast(message, type = "info", duration = 3000) {
+        // Once the session has expired every request fails the same way; the
+        // banner explains it, so do not pile up one error toast per request.
+        if (authRequired && type === "error") return;
         const toast = document.createElement("div");
         toast.className = `toast toast-${type}`;
         toast.textContent = message;
@@ -909,37 +1013,50 @@
             applyFilters();
 
             // Auto-poll until pipeline reaches a terminal state
-            const terminalStatuses = ["completed", "failed"];
-            const nonTerminal = !terminalStatuses.includes(data.status);
-            if (nonTerminal) {
+            const nonTerminal = !TERMINAL_STATUSES.includes(data.status);
+            if (nonTerminal && !authRequired) {
                 if (!window.__autoPollTimer) {
-                    window.__autoPollTimer = setInterval(async () => {
-                        try {
-                            const fresh = await apiFetch(`/${RUN_ID}`);
-                            if (fresh && fresh.rows && fresh.rows.length > 0) {
-                                reportData = fresh;
-                                renderHeader(fresh);
-                                renderSummary(fresh);
-                                applyFilters();
-                            }
-                            if (terminalStatuses.includes(fresh.status)) {
-                                console.log('[report] auto-poll stopping, terminal status=', fresh.status);
-                                clearInterval(window.__autoPollTimer);
-                                window.__autoPollTimer = null;
-                            }
-                        } catch (e) { console.warn('[report] auto-poll error:', e); }
-                    }, 8000);
+                    window.__autoPollTimer = setInterval(autoPollTick, 8000);
                 }
             } else {
-                if (window.__autoPollTimer) {
-                    clearInterval(window.__autoPollTimer);
-                    window.__autoPollTimer = null;
-                }
+                stopAutoPoll();
             }
 
         } catch (err) {
-            els.tableBody.innerHTML = `<tr><td colspan="8" class="loading-cell">❌ ${t('toast.loadFailed', {msg: escapeHtml(err.message)})}</td></tr>`;
-            showToast(t('toast.loadFailed', {msg: err.message}), "error");
+            const msg = err && err.authRequired
+                ? tOr('reportAuth.sessionExpired', null, err.message)
+                : err.message;
+            els.tableBody.innerHTML = `<tr><td colspan="8" class="loading-cell">❌ ${t('toast.loadFailed', {msg: escapeHtml(msg)})}</td></tr>`;
+            showToast(t('toast.loadFailed', {msg: msg}), "error");
+        }
+    }
+
+    // One auto-poll step (every 8 s while the pipeline is still running).
+    async function autoPollTick() {
+        if (authRequired) { stopAutoPoll(); return; }
+        try {
+            const fresh = await apiFetch(`/${RUN_ID}`);
+            if (fresh && fresh.rows && fresh.rows.length > 0) {
+                reportData = fresh;
+                renderHeader(fresh);
+                renderSummary(fresh);
+                applyFilters();
+            }
+            if (fresh && TERMINAL_STATUSES.includes(fresh.status)) {
+                console.log('[report] auto-poll stopping, terminal status=', fresh.status);
+                stopAutoPoll();
+            }
+        } catch (e) {
+            // 401 → handleAuthRequired() has already stopped the poll.
+            if (e && e.authRequired) { stopAutoPoll(); return; }
+            console.warn('[report] auto-poll error:', e);
+        }
+    }
+
+    function stopAutoPoll() {
+        if (window.__autoPollTimer) {
+            clearInterval(window.__autoPollTimer);
+            window.__autoPollTimer = null;
         }
     }
 
@@ -999,7 +1116,7 @@
                 resumeBtn.textContent = _isZhBtn ? "⏳ 準備中…" : "⏳ Preparing…";
                 const chainlitRoot = window.location.protocol + "//" + window.location.hostname + ":3000";
                 try {
-                    await fetch(`${API_BASE}/resume-trigger`, {
+                    await authFetch(`${API_BASE}/resume-trigger`, {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ run_id: runId }),
@@ -1027,19 +1144,70 @@
 
     function renderSummary(data) {
         const summary = data.summary || {};
-        const vd = summary.verdict_distribution || {};
+        // verdict_counts (all five, newer API) is preferred over verdict_distribution.
+        const vd = summary.verdict_counts || summary.verdict_distribution || {};
         const budget = data.llm_budget || {};
 
+        // Counts per verdict; compliance rate over ASSESSED rows only
+        // (insufficient_data / not_applicable are neither passes nor findings).
+        const tally = RV.tally(vd, summary.total_rows || 0);
+
         els.totalRows.textContent = summary.total_rows || 0;
-        els.fullCompliance.textContent = vd.full_compliance || 0;
-        els.partialCompliance.textContent = vd.partial_compliance || 0;
-        els.nonCompliance.textContent = vd.non_compliance || 0;
+        els.fullCompliance.textContent = tally.full;
+        els.partialCompliance.textContent = tally.partial;
+        els.nonCompliance.textContent = tally.non;
+        if (els.insufficientData) els.insufficientData.textContent = tally.insufficient;
+        if (els.notApplicable) els.notApplicable.textContent = tally.notApplicable;
         els.flaggedCount.textContent = summary.flagged_for_ra || 0;
+        renderAssessedNote(tally);
+        renderLegacyNumberingNote(data);
 
         const used = budget.total_tokens_used || 0;
         const pct = budget.usage_percent || 0;
         els.tokenUsage.textContent = `${pct}%`;
         els.tokenUsage.title = `${used.toLocaleString()} tokens`;
+    }
+
+    // Runs written before the 2026-12 clause renumbering carry no
+    // checklist_numbering stamp; their clause ids are legacy ids (shown as stored).
+    function renderLegacyNumberingNote(data) {
+        const el = els.summaryAssessedNote;
+        if (!el || !data) return;
+        const meta = data.run_metadata;
+        if (!meta || typeof meta !== "object") return;  // API does not expose run metadata
+        const numbering = data.checklist_numbering
+            || meta.checklist_numbering
+            || (data.summary && data.summary.checklist_numbering);
+        if (numbering) return;
+        el.insertAdjacentHTML("beforeend", ` <span class="legacy-numbering-note">${escapeHtml(tOr('reportNumbering.legacyNote', null, 'This run uses the pre-2026-12 clause numbering.'))}</span>`);
+    }
+
+    // "Compliance rate (assessed only) … ; N items could not be judged …"
+    function renderAssessedNote(tally) {
+        const el = els.summaryAssessedNote;
+        if (!el) return;
+        if (!tally || (tally.total === 0)) { el.innerHTML = ""; return; }
+        const parts = [];
+        parts.push(`<span class="note-rate" title="${escapeHtml(tOr('summary.rateTitle', null, ''))}">${escapeHtml(tOr('summary.assessedNote', {
+            rate: RV.formatRate(tally.rate),
+            full: tally.full,
+            assessed: tally.assessed,
+            findings: tally.findings,
+        }, `Compliance rate (assessed items only): ${RV.formatRate(tally.rate)}`))}</span>`);
+        if (tally.unassessed > 0) {
+            parts.push(`<span class="note-unassessed">${escapeHtml(tOr('summary.unassessedNote', {
+                n: tally.unassessed,
+                insufficient: tally.insufficient,
+                na: tally.notApplicable,
+            }, `${tally.unassessed} item(s) could not be judged`))}</span>`);
+        }
+        if (tally.other > 0) {
+            parts.push(`<span>${escapeHtml(tOr('summary.otherNote', { n: tally.other }, `${tally.other} unrecognised`))}</span>`);
+        }
+        if (tally.pending > 0) {
+            parts.push(`<span>${escapeHtml(tOr('summary.pendingNote', { n: tally.pending }, `${tally.pending} pending`))}</span>`);
+        }
+        el.innerHTML = parts.join(" ");
     }
 
 
@@ -1062,11 +1230,19 @@
 
         // Verdicts
         els.filterVerdict.innerHTML = `<option value="">${window.__i18n ? window.__i18n.t("filter.allVerdicts") : "All Verdicts"}</option>`;
-        (filters.verdicts || []).forEach((v) => {
+        // All five verdicts are always offered (in Verdict.ALL order), plus any
+        // other value the server lists; server labels win when present.
+        const _serverVerdicts = {};
+        (filters.verdicts || []).forEach((v) => { if (v && v.value) _serverVerdicts[v.value] = v; });
+        const _verdictValues = RV.ALL.concat(Object.keys(_serverVerdicts).filter((k) => !RV.isKnownVerdict(k)));
+        _verdictValues.forEach((value) => {
+            const v = _serverVerdicts[value] || { value: value };
+            const d = RV.describeVerdict(value, t);
             const opt = document.createElement("option");
-            opt.value = v.value;
-            const _lbl = _isEn ? (v.label_en || v.label_zh || v.value) : _isJa ? (v.label_ja || v.label_zh || v.value) : (v.label_zh || v.value);
-            opt.textContent = `${v.icon || ""} ${_lbl}`;
+            opt.value = value;
+            const _srv = _isEn ? (v.label_en || v.label_zh) : _isJa ? (v.label_ja || v.label_zh) : v.label_zh;
+            const _lbl = RV.stripIcon(_srv || (d.known ? d.label : value), d.icon || v.icon || "");
+            opt.textContent = `${d.icon || v.icon || ""} ${_lbl}`.trim();
             els.filterVerdict.appendChild(opt);
         });
 
@@ -1106,7 +1282,9 @@
                 const haystack = [
                     r.clause_id, r.clause_title, r.doc_id, r.doc_title,
                     r.audit_question, r.verdict_label_zh, r.risk_label_zh, r.verdict_label_en, r.risk_label_en,
-                ].join(" ").toLowerCase();
+                    r.verdict_label_ja, r.verdict ? RV.verdictText(r.verdict, t) : "",
+                    RV.shouldShowBasis(r.verdict_basis) ? RV.basisLabel(r.verdict_basis, t, true) : "",
+                ].filter((x) => x != null).join(" ").toLowerCase();
                 return haystack.includes(searchText);
             });
         }
@@ -1330,7 +1508,7 @@
         const evPct = evTotal > 0 ? Math.round((evFound / evTotal) * 100) : 0;
         const evFillClass = evPct >= 100 ? "fill-full" : evPct > 0 ? "fill-partial" : "fill-none";
 
-        const verdictBadge = getVerdictBadge(r.verdict, r.verdict_icon, r.verdict ? t("verdict." + r.verdict) : "", !!r.ra_override);
+        const verdictBadge = getVerdictCell(r);
 
         const riskTooltip = r.risk_level && r.gap_severity && r.audit_impact
             ? `${r.audit_impact} × ${r.gap_severity} → ${r.risk_level}`
@@ -1345,11 +1523,11 @@
         return `
         <tr class="${rowClass}" data-row-id="${escapeAttr(r.row_id)}">
             <td class="col-clause">
-                <div class="clause-id">${escapeHtml(r.clause_id)}</div>
+                <div class="clause-id">${escapeHtml(r.clause_id || RV.DASH)}</div>
                 <div class="clause-title">${escapeHtml(getClauseTitle(r))}</div>
             </td>
             <td class="col-doc">
-                <div class="doc-id">${escapeHtml(r.doc_id)}</div>
+                <div class="doc-id">${escapeHtml(r.doc_id || RV.DASH)}</div>
                 <div class="doc-title" title="${escapeAttr(r.doc_title)}">${escapeHtml(r.doc_title)}</div>
             </td>
             <td class="col-question">
@@ -1385,21 +1563,56 @@
         </tr>`;
     }
 
+    // Verdict badge for all five verdicts (see report_verdicts.js).
+    // `icon` / `label` are kept for compatibility; for a known verdict the
+    // canonical icon is used and the label is de-duplicated (some locales embed
+    // the icon in the label).  An unknown value shows a dash with the raw value
+    // in the tooltip; no verdict yet shows "— not judged".
     function getVerdictBadge(verdict, icon, label, hasOverride) {
-        if (!verdict) return '<span class="badge badge-insufficient">— ' + t('ui.notJudged') + '</span>';
-        const classMap = {
-            full_compliance: "badge-full",
-            partial_compliance: "badge-partial",
-            non_compliance: "badge-non",
-            insufficient_data: "badge-insufficient",
-        };
-        const cls = classMap[verdict] || "badge-insufficient";
+        if (!verdict) return '<span class="badge badge-insufficient">— ' + escapeHtml(tOr('ui.notJudged', null, '')) + '</span>';
+        const d = RV.describeVerdict(verdict, t);
         const overrideClass = hasOverride ? " badge-override" : "";
-        return `<span class="badge ${cls}${overrideClass}">${icon || ""} ${label || verdict}</span>`;
+        if (!d.known) {
+            return `<span class="badge ${d.cls}${overrideClass}" title="${escapeAttr(d.title)}">${RV.DASH}</span>`;
+        }
+        const lbl = RV.stripIcon(label && label !== "verdict." + verdict ? label : d.label, d.icon) || d.label;
+        return `<span class="badge ${d.cls}${overrideClass}">${d.icon} ${escapeHtml(lbl)}</span>`;
+    }
+
+    // Inline verdict text ("✅ Full Compliance" / "—" with the raw value as tooltip).
+    function verdictInline(verdict) {
+        if (!verdict) return RV.DASH;
+        const d = RV.describeVerdict(verdict, t);
+        return d.known
+            ? escapeHtml(d.icon + " " + d.label)
+            : `<span title="${escapeAttr(d.title)}">${RV.DASH}</span>`;
+    }
+
+    // Table / detail verdict cell: badge + verdict-basis note (when the verdict
+    // did not come from plain evidence counting) + rule-engine verdict note
+    // (when an RA override or the debate changed the verdict).
+    function getVerdictCell(r) {
+        let html = getVerdictBadge(r.verdict, r.verdict_icon, "", !!r.ra_override);
+        if (r.ra_override) {
+            // An RA override does not change verdict_basis: the reviewer, not
+            // the rule basis, explains the current verdict.
+            const _ov = (typeof r.ra_override === "object") ? r.ra_override : {};
+            const _tip = tOr('verdictInfo.raOverride', null, 'Set by the reviewer (RA override)') + (_ov.reason ? ` — ${_ov.reason}` : "");
+            html += `<div class="verdict-basis-note" title="${escapeAttr(_tip)}">ⓘ ${escapeHtml(tOr('verdictInfo.raOverrideShort', null, 'RA override'))}</div>`;
+        } else if (RV.shouldShowBasis(r.verdict_basis)) {
+            html += `<div class="verdict-basis-note" title="${escapeAttr(RV.basisLabel(r.verdict_basis, t, false))}">ⓘ ${escapeHtml(RV.basisLabel(r.verdict_basis, t, true))}</div>`;
+        }
+        if (r.rule_verdict && r.verdict && r.rule_verdict !== r.verdict) {
+            const ruleTxt = RV.verdictText(r.rule_verdict, t);
+            html += `<div class="verdict-rule-note" title="${escapeAttr(tOr('verdictInfo.ruleVerdict', null, 'Rule-engine verdict'))}">${escapeHtml(tOr('verdictInfo.ruleVerdictShort', { verdict: ruleTxt }, 'Rule engine: ' + ruleTxt))}</div>`;
+        }
+        return html;
     }
 
     function getRiskBadge(risk, icon, label) {
-        if (!risk) return '<span class="badge badge-insufficient">— ' + t('ui.notAssessed') + '</span>';
+        // No risk level: the row is not judged yet, or it is one of the
+        // "cannot judge" verdicts (risk_matrix.verdict_to_risk → None).
+        if (!risk) return `<span class="badge badge-insufficient" title="${escapeAttr(tOr('verdictInfo.noRiskLevel', null, ''))}">${RV.DASH}</span>`;
         const classMap = {
             immediate_correction: "badge-risk-immediate",
             deadline_correction: "badge-risk-deadline",
@@ -1407,8 +1620,64 @@
             suggested_improvement: "badge-risk-suggested",
             compliant: "badge-risk-compliant",
         };
-        const cls = classMap[risk] || "badge-insufficient";
-        return `<span class="badge ${cls}">${icon || ""} ${label || risk}</span>`;
+        const cls = classMap[risk];
+        if (!cls) {
+            return `<span class="badge badge-unknown" title="${escapeAttr(tOr('verdictInfo.unknownValue', { value: risk }, String(risk)))}">${RV.DASH}</span>`;
+        }
+        const lbl = label && label !== "risk." + risk ? label : tOr("risk." + risk, null, risk);
+        return `<span class="badge ${cls}">${icon && !String(lbl).startsWith(icon) ? icon + " " : ""}${escapeHtml(lbl)}</span>`;
+    }
+
+    // Detail panel: why the row has its verdict.  Shown only when there is
+    // something beyond plain evidence counting to explain.
+    function renderVerdictInfoSection(row) {
+        const lines = [];
+        const label = (key, fb) => escapeHtml(tOr(key, null, fb));
+
+        if (row.ra_override) {
+            // RA override: the reviewer set the verdict (verdict_basis still
+            // describes the pre-override verdict, so it is not shown as the reason).
+            const _ov = (typeof row.ra_override === "object") ? row.ra_override : {};
+            lines.push(`<div><strong>${label('verdictInfo.basis', 'Verdict basis')}:</strong> ${label('verdictInfo.raOverride', 'Set by the reviewer (RA override)')}${_ov.reason ? ` — ${escapeHtml(_ov.reason)}` : ""}</div>`);
+        } else if (RV.shouldShowBasis(row.verdict_basis)) {
+            lines.push(`<div><strong>${label('verdictInfo.basis', 'Verdict basis')}:</strong> ${escapeHtml(RV.basisLabel(row.verdict_basis, t, false))}</div>`);
+        }
+        if (row.rule_verdict && row.verdict && row.rule_verdict !== row.verdict) {
+            lines.push(`<div><strong>${label('verdictInfo.ruleVerdict', 'Rule-engine verdict')}:</strong> ${verdictInline(row.rule_verdict)} → ${label('detail.verdict', 'Verdict')}: ${verdictInline(row.verdict)}</div>`);
+        }
+        if (row.doc_content_status) {
+            lines.push(`<div><strong>${label('verdictInfo.docContent', 'Document content')}:</strong> ${escapeHtml(RV.contentStatusLabel(row.doc_content_status, t))}</div>`);
+        }
+
+        const ap = row.applicability;
+        if (ap && typeof ap === "object" && (ap.applicable === false || ap.reason || ap.quote)) {
+            const state = ap.applicable === false
+                ? label('verdictInfo.notApplicableClaim', 'Stated as not applicable')
+                : label('verdictInfo.applicable', 'Applicable');
+            let h = `<div><strong>${label('verdictInfo.applicability', 'Applicability')}:</strong> ${state}`;
+            if (ap.reason) h += `<div>${label('verdictInfo.reason', 'Reason')}: ${escapeHtml(ap.reason)}</div>`;
+            if (ap.quote) {
+                h += `<div class="verdict-info-quote">${label('verdictInfo.quote', 'Quoted sentence')}: “${escapeHtml(ap.quote)}”</div>`;
+                h += ap.verified
+                    ? `<div class="verdict-info-verified">${label('verdictInfo.quoteVerified', 'quote found in the document text')}</div>`
+                    : `<div class="verdict-info-unverified">${label('verdictInfo.quoteNotVerified', 'quote not found in the document text')}</div>`;
+            }
+            h += `</div>`;
+            lines.push(h);
+        }
+
+        if (row.debate_verdict && typeof row.debate_verdict === "object") {
+            const ds = RV.debateSummary(row.debate_verdict, t);
+            if (ds.text) {
+                lines.push(`<div><strong>${label('verdictInfo.debate', 'Cross-examination proposal')}:</strong> ${escapeHtml(ds.text)}</div>`);
+            }
+        }
+
+        if (!lines.length) return "";
+        const heading = RV.isUnassessed(row.verdict)
+            ? label('verdictInfo.unassessedTitle', 'Why this item could not be judged')
+            : label('verdictInfo.basis', 'Verdict basis');
+        return `<div class="verdict-info-section"><h4>ⓘ ${heading}</h4>${lines.join("")}</div>`;
     }
 
 
@@ -1459,11 +1728,15 @@
                         }
                     </span>
                     <span class="detail-label">${_i18nT("detail.verdict")}</span>
-                    <span class="detail-value">${getVerdictBadge(row.verdict, row.verdict_icon, row.verdict ? t("verdict." + row.verdict) : "", !!row.ra_override)}</span>
+                    <span class="detail-value">${getVerdictBadge(row.verdict, row.verdict_icon, "", !!row.ra_override)}</span>
                     <span class="detail-label">${_i18nT("detail.riskLevel")}</span>
-                    <span class="detail-value">${getRiskBadge(row.risk_level, row.risk_icon, row.risk_level ? t("risk." + row.risk_level) : "")}</span>
+                    <span class="detail-value">${getRiskBadge(row.risk_level, row.risk_icon, "")}</span>
                 </div>
             </div>`;
+
+            // Why the verdict is what it is: basis, rule-engine verdict,
+            // document content status, applicability and the debate proposal.
+            html += renderVerdictInfoSection(row);
 
             // Show question pool only for Side A (static rotation).
             // Side B is an LLM-generated custom question — no static pool applies.
@@ -1479,7 +1752,7 @@
                 // Previously used row.audit_question which could be a different language
                 // from the pool when the UI language differs from the audit run language.
                 (function(clauseId, containerId, fallbackQ) {
-                    fetch(`/api/report/crossref/clause-questions?clause_id=${encodeURIComponent(clauseId)}&lang=${encodeURIComponent((window.__i18n && window.__i18n.lang) || 'en-US')}`)
+                    authFetch(`/api/report/crossref/clause-questions?clause_id=${encodeURIComponent(clauseId)}&lang=${encodeURIComponent((window.__i18n && window.__i18n.lang) || 'en-US')}`)
                         .then(r => r.ok ? r.json() : null)
                         .then(data => {
                             const container = document.getElementById(containerId);
@@ -1505,7 +1778,9 @@
                             const container = document.getElementById(containerId);
                             if (container) container.innerHTML = `<p class="no-data">${escapeHtml(fallbackQ || '—')}</p>`;
                         });
-                })(row.clause_id, `questionPoolDetail_${rowId}`, getAuditQuestion(row));
+                // Checklist lookup key: for runs stored before the clause
+                // renumbering the API maps the stored id to today's key.
+                })(row.checklist_clause_id || row.clause_id, `questionPoolDetail_${rowId}`, getAuditQuestion(row));
             } else {
                 html += `<div class="detail-section question-pool-section">
                     <h3>📚 ${_i18nT("detail.allQuestions") || "Complete Question Pool (ISO 13485)"}</h3>
@@ -1515,12 +1790,19 @@
                 </div>`;
             }
 
-            // Risk reasoning section — show formula and evidence stats
-            if (row.risk_level && row.gap_severity) {
-                const formula = `${escapeHtml(row.audit_impact || '?')} × ${escapeHtml(row.gap_severity)} → ${escapeHtml(row.risk_level)}`;
+            // Risk reasoning section — show formula and evidence stats.
+            // "Cannot judge" rows have no risk level (no formula) but still get
+            // the evidence statistics and the evidence editor, so a reviewer
+            // can supply the missing judgement.
+            const _hasRiskFormula = !!(row.risk_level && row.gap_severity);
+            if (_hasRiskFormula || RV.isUnassessed(row.verdict)) {
                 html += `<div class="risk-reasoning">
-                    <h4>⚖️ ${_i18nT('detail.riskReasoning')}</h4>
-                    <div class="risk-formula">📊 ${_i18nT('detail.auditImpact')}(${escapeHtml(row.audit_impact || '?')}) × ${_i18nT('detail.gapSeverity')}(${escapeHtml(t('gap.' + row.gap_severity))}) → ${_i18nT('detail.riskLevel')}(${escapeHtml(t('risk.' + row.risk_level))})</div>`;
+                    <h4>⚖️ ${_i18nT('detail.riskReasoning')}</h4>`;
+                if (_hasRiskFormula) {
+                    html += `<div class="risk-formula">📊 ${_i18nT('detail.auditImpact')}(${escapeHtml(row.audit_impact || '?')}) × ${_i18nT('detail.gapSeverity')}(${escapeHtml(tOr('gap.' + row.gap_severity, null, row.gap_severity))}) → ${_i18nT('detail.riskLevel')}(${escapeHtml(tOr('risk.' + row.risk_level, null, row.risk_level))})</div>`;
+                } else {
+                    html += `<div class="risk-formula">${escapeHtml(tOr('verdictInfo.noRiskLevel', null, RV.DASH))}</div>`;
+                }
 
                 // Extract evidence_stats from phase_3.output if available
                 const p3 = (row.phase_results || {}).phase_3;
@@ -1532,6 +1814,7 @@
                         <div class="evidence-stat-item stat-inadequate"><span class="stat-value">${stats.inadequate || 0}</span>${_i18nT('evidence.inadequateLabel')}</div>
                         <div class="evidence-stat-item stat-outdated"><span class="stat-value">${stats.outdated || 0}</span>${_i18nT('evidence.outdatedLabel')}</div>
                         <div class="evidence-stat-item stat-missing"><span class="stat-value">${stats.missing || 0}</span>${_i18nT('evidence.missing')}</div>
+                        ${stats.unassessed ? `<div class="evidence-stat-item stat-unassessed"><span class="stat-value">${stats.unassessed}</span>${escapeHtml(tOr('verdictInfo.unassessedStat', null, 'Not analysed'))}</div>` : ""}
                     </div>`;
                 }
 
@@ -1549,7 +1832,7 @@
             // RA Override info
             if (row.ra_override) {
                 html += `<div class="ra-override-info">
-                    <strong>✏️ ${_i18nT('detail.raOverridden')}</strong>：${escapeHtml(row.ra_override.verdict)} — ${escapeHtml(row.ra_override.reason || "")}
+                    <strong>✏️ ${_i18nT('detail.raOverridden')}</strong>：${verdictInline(row.ra_override.verdict)} — ${escapeHtml(row.ra_override.reason || "")}
                     <div style="font-size:0.75rem;color:#64748b;margin-top:4px">
                         ${_i18nT('detail.overriddenBy')}: ${escapeHtml(row.ra_override.by || "—")} | 
                         ${_i18nT('detail.time')}: ${formatTimestamp(row.ra_override.at)}
@@ -1572,11 +1855,18 @@
                     <ul class="evidence-list">`;
 
                 for (const ev of evidenceItems) {
-                    const evClass = ev.found ? (ev.is_inadequate ? "inadequate" : "found") : "not-found";
-                    const statusIcon = ev.found ? (ev.is_inadequate ? "⚠️" : "✅") : "❌";
+                    // An item the model never judged (analysis_status) is
+                    // "not analysed", not "not found".
+                    const evSt = RV.evidenceStatus(ev);
+                    const evUnassessed = evSt === "not_analyzed" || evSt === "analysis_failed";
+                    const evClass = ev.found ? (ev.is_inadequate ? "inadequate" : "found") : (evUnassessed ? "not-found unassessed" : "not-found");
+                    const statusIcon = ev.found ? (ev.is_inadequate ? "⚠️" : "✅") : (evUnassessed ? "⬜" : "❌");
+                    const statusNote = evUnassessed
+                        ? ` <small>(${escapeHtml(tOr(evSt === "not_analyzed" ? "evidence.notAnalyzed" : "evidence.analysisFailed", null, evSt))})</small>`
+                        : "";
 
                     html += `<li class="evidence-item ${evClass}">
-                        <div class="evidence-name">${statusIcon} ${escapeHtml(ev.evidence_name || t("evidence.unknown"))}</div>`;
+                        <div class="evidence-name">${statusIcon} ${escapeHtml(ev.evidence_name || t("evidence.unknown"))}${statusNote}</div>`;
 
                     if (ev.source_doc_id) {
                         html += `<div class="evidence-source">📄 ${_i18nT('evidence.source')}: ${escapeHtml(ev.source_doc_id)}${ev.source_section ? ` — ${escapeHtml(ev.source_section)}` : ""}</div>`;
@@ -1632,16 +1922,30 @@
                         <span class="crossexam-verdict-value">${escapeHtml(overallStatusText)}</span>
                         ${row.flagged_for_ra ? `<div class="crossexam-ra-notice">🚩 ${_i18nT('ui.raDecisionRequired') || 'RA Review Required — All 3 rounds completed without agreement. Human expert review needed.'}</div>` : ""}
                         ${finalAgreed === true ? `<div class="crossexam-agreed-notice">✅ ${_i18nT('ui.crossexamAgreedDetail') || 'Verifier and Analyzer reached consensus. Compliance verdict is well-supported.'}</div>` : ""}
+                        ${row.debate_verdict && typeof row.debate_verdict === "object"
+                            ? `<div class="verdict-rule-note">⚖️ ${escapeHtml(RV.debateSummary(row.debate_verdict, t).text)}</div>`
+                            : ""}
                     </div>`;
 
                 for (let i = 0; i < rounds.length; i++) {
                     const round = rounds[i];
-                    // Correctly derive agreement from verifier's agreement_level
-                    const roundAgreed = (round.verifier && typeof round.verifier === 'object')
-                        ? round.verifier.agreement_level === 'agree'
-                        : false;
+                    // round.agreed (current runs) also requires both sides to
+                    // propose the same verdict; old runs only have the
+                    // verifier's agreement_level.
+                    const roundAgreed = (typeof round.agreed === 'boolean')
+                        ? round.agreed
+                        : ((round.verifier && typeof round.verifier === 'object')
+                            ? round.verifier.agreement_level === 'agree'
+                            : false);
                     const statusIcon = roundAgreed ? "✅" : "❌";
                     const statusText = roundAgreed ? t("ui.agreed") : t("ui.disagreed");
+                    // Verdicts proposed by each side in this round (current runs)
+                    const _roundVerdicts = (round.analyzer_verdict || round.verifier_verdict)
+                        ? `<div class="verdict-rule-note">${escapeHtml(tOr('verdictInfo.debateLine', {
+                            analyzer: round.analyzer_verdict ? RV.verdictText(round.analyzer_verdict, t) : tOr('verdictInfo.noProposal', null, '—'),
+                            verifier: round.verifier_verdict ? RV.verdictText(round.verifier_verdict, t) : tOr('verdictInfo.noProposal', null, '—'),
+                        }, ''))}</div>`
+                        : "";
 
                     const _roundStatusClass = roundAgreed ? "round-status round-status-agreed" : "round-status round-status-disagreed";
                     html += `<div class="verification-round">
@@ -1649,6 +1953,7 @@
                             <span class="round-label">${t('ui.roundN', {n: i + 1})}</span>
                             <span class="${_roundStatusClass}">${statusIcon} ${statusText}</span>
                         </div>
+                        ${_roundVerdicts}
                         <div class="verification-round-body">`;
 
                     // Analyzer section (always render if data present)
@@ -1775,9 +2080,10 @@
                     if (key === 'phase_3' && pr.output) {
                         const out = pr.output;
                         const parts = [];
-                        if (out.gap_severity) parts.push(`${t('detail.gapSeverity')}: ${t('gap.' + out.gap_severity)}`);
-                        if (out.risk_level) parts.push(`${t('detail.riskLevel')}: ${t('risk.' + out.risk_level)}`);
-                        if (out.verdict) parts.push(`${t('detail.verdict')}: ${t('verdict.' + out.verdict)}`);
+                        if (out.gap_severity) parts.push(`${t('detail.gapSeverity')}: ${tOr('gap.' + out.gap_severity, null, out.gap_severity)}`);
+                        if (out.risk_level) parts.push(`${t('detail.riskLevel')}: ${tOr('risk.' + out.risk_level, null, out.risk_level)}`);
+                        if (out.verdict) parts.push(`${t('detail.verdict')}: ${RV.isKnownVerdict(out.verdict) ? RV.verdictText(out.verdict, t) : RV.DASH + ' (' + out.verdict + ')'}`);
+                        if (RV.shouldShowBasis(out.verdict_basis)) parts.push(RV.basisLabel(out.verdict_basis, t, true));
                         if (parts.length) {
                             html += `<span class="detail-label"></span>
                                 <span class="detail-value" style="font-size:0.78rem;color:#78350f">└─ ${escapeHtml(parts.join(' | '))}</span>`;
@@ -1806,8 +2112,10 @@
         const row = findRow(rowId);
         if (!row) return;
 
-        els.overrideCurrent.innerHTML = getVerdictBadge(row.verdict, row.verdict_icon, row.verdict ? t("verdict." + row.verdict) : "", !!row.ra_override);
-        els.overrideVerdict.value = row.verdict || "full_compliance";
+        els.overrideCurrent.innerHTML = getVerdictCell(row);
+        // Pre-select the current verdict only when it is one of the options
+        // (an unknown value would leave the <select> blank).
+        els.overrideVerdict.value = RV.isKnownVerdict(row.verdict) ? row.verdict : "full_compliance";
         els.overrideReason.value = "";
 
         openModal(els.overrideModal);
@@ -1933,7 +2241,7 @@
                         <div class="history-action ${cls}">${label}</div>`;
 
                     if (entry.action === "override_verdict") {
-                        html += `<div>${t('history.prevVerdict')}: ${escapeHtml(entry.previous_verdict || '—')} → ${t('history.newVerdict')}: ${escapeHtml(entry.new_verdict || '—')}</div>
+                        html += `<div>${t('history.prevVerdict')}: ${verdictInline(entry.previous_verdict)} → ${t('history.newVerdict')}: ${verdictInline(entry.new_verdict)}</div>
                             <div>${t('history.reason')}: ${escapeHtml(entry.reason || '—')}</div>`;
                     } else if (entry.action === "add_note") {
                         html += `<div>${t('history.note')}: ${escapeHtml(entry.new_note || '—')}</div>`;
@@ -1955,7 +2263,7 @@
             if (data.ra_override) {
                 els.historyBody.insertAdjacentHTML("afterbegin", `
                     <div class="ra-override-info" style="margin-bottom:16px">
-                        <strong>✏️ ${t('history.currentOverride')}</strong>：${escapeHtml(data.ra_override.verdict || "—")} — ${escapeHtml(data.ra_override.reason || "")}
+                        <strong>✏️ ${t('history.currentOverride')}</strong>：${verdictInline(data.ra_override.verdict)} — ${escapeHtml(data.ra_override.reason || "")}
                     </div>`);
             }
 
@@ -2984,6 +3292,8 @@
         const regIds = data.regulation_ids || [];
         const _sumLang = (window.__i18n && window.__i18n.lang) || "en-US";
         const _sumIsZh = _sumLang.startsWith("zh");
+        // Denominator = clauses actually in this mapping (no hard-coded count).
+        const _clauseTotal = Number(data.iso_clause_count) || (data.rows || []).length;
         let html = "";
 
         for (const rid of regIds) {
@@ -3013,7 +3323,7 @@
                 ${notAnalyzedCount > 0 ? `<div class="stat-row"><span>🔲 ${t('crossref.legendNotAnalyzed')}</span><strong style="color:var(--muted,#888)">${notAnalyzedCount}</strong></div>` : ''}
                 <div class="stat-row"><span>🚨 ${t('ui.uniqueReqs')}</span><strong style="color:var(--non-compliant)">${uniqueReqs.length}</strong></div>
                 <div class="stat-bar">
-                    <div class="stat-bar-fill" style="width:${Math.round(fullCount / (data.iso_clause_count || 71) * 100)}%;background:var(--compliant)"></div>
+                    <div class="stat-bar-fill" style="width:${_clauseTotal > 0 ? Math.min(100, Math.round(fullCount / _clauseTotal * 100)) : 0}%;background:var(--compliant)"></div>
                 </div>
             </div>`;
         }
@@ -3400,8 +3710,31 @@
 
     let sseSource = null;  // EventSource instance
     let sseConnected = false;
+    // Reconnect bookkeeping: bounded exponential backoff, and no reconnect at
+    // all once the session has expired (HTTP 401 → handleAuthRequired()).
+    let sseReconnectTimer = null;
+    let sseReconnectAttempts = 0;
+    let sseWasOpen = false;  // a stream was established since the last manual connect
+    let ssePipelineDone = false;  // pipeline_complete seen: never reconnect
+    const SSE_MAX_RECONNECT_ATTEMPTS = 8;
 
-    function connectSSE() {
+    // `_evt` is the click event when called from the button; `_isRetry` is
+    // true only for the automatic reconnect below.
+    function connectSSE(_evt, _isRetry) {
+        if (sseReconnectTimer) {
+            clearTimeout(sseReconnectTimer);
+            sseReconnectTimer = null;
+        }
+        if (authRequired) {
+            updateSSEStatus("", "🔒 " + tOr('reportAuth.required', null, 'Authentication required'));
+            return;
+        }
+        if (_isRetry !== true) {
+            sseReconnectAttempts = 0;
+            sseWasOpen = false;
+            ssePipelineDone = false;
+        }
+
         const runId = (els.sseRunIdInput && els.sseRunIdInput.value.trim()) || RUN_ID;
         if (!runId) {
             showToast(t('toast.enterRunId'), "error");
@@ -3419,19 +3752,22 @@
         addSystemMessage("🔌 " + t("sse.connecting"));
 
         try {
-            sseSource = new EventSource(`${API_BASE}/${encodeURIComponent(runId)}/stream`);
+            // Same-origin EventSource requests carry the session cookie.
+            const src = new EventSource(`${API_BASE}/${encodeURIComponent(runId)}/stream`);
+            sseSource = src;
 
-            sseSource.onopen = function () {
+            src.onopen = function () {
                 sseConnected = true;
+                sseWasOpen = true;
+                sseReconnectAttempts = 0;  // Reset reconnect counter on successful connect
                 updateSSEStatus("connected", "🟢 " + t("sse.connected"));
                 els.btnConnectSSE.textContent = "❌ " + t("sse.disconnect");
                 els.btnPauseExam.disabled = false;
                 els.humanMessageInput.disabled = false;
                 els.btnSendHuman.disabled = false;
             };
-                window.__sseReconnectAttempts = 0;  // Reset reconnect counter on successful connect
 
-            sseSource.onmessage = function (event) {
+            src.onmessage = function (event) {
                 try {
                     const data = JSON.parse(event.data);
                     handleSSEEvent(data);
@@ -3440,22 +3776,8 @@
                 }
             };
 
-            sseSource.onerror = function () {
-                if (sseConnected) {
-                    sseConnected = false;
-                    addSystemMessage("❌ " + t("sse.disconnected"));
-                    updateSSEStatus("", "⚠️ " + t("sse.reconnecting"));
-                    // Auto-reconnect with exponential backoff
-                    if (!window.__sseReconnectAttempts) window.__sseReconnectAttempts = 0;
-                    window.__sseReconnectAttempts++;
-                    const delay = Math.min(1000 * Math.pow(2, window.__sseReconnectAttempts - 1), 30000);
-                    setTimeout(() => {
-                        if (!sseConnected) {
-                            addSystemMessage(`🔄 ${t('sse.reconnectAttempt', {n: window.__sseReconnectAttempts})}`);
-                            connectSSE();
-                        }
-                    }, delay);
-                }
+            src.onerror = function () {
+                handleSSEError(src, runId);
             };
 
         } catch (err) {
@@ -3463,7 +3785,54 @@
         }
     }
 
+    // EventSource does not expose the HTTP status of a failed (re)connect, and
+    // the browser's own retry loop either retries forever or gives up silently
+    // (401 → readyState CLOSED).  So: close the source, ask one cheap endpoint
+    // whether the session is still valid (a 401 there triggers the central
+    // handleAuthRequired()), and only then reconnect — with backoff and a cap.
+    function handleSSEError(src, runId) {
+        if (src !== sseSource) return;  // a newer connection replaced this one
+        const wasConnected = sseConnected;
+        sseConnected = false;
+        src.close();
+        sseSource = null;
+        if (authRequired) return;
+        if (wasConnected) addSystemMessage("❌ " + t("sse.disconnected"));
+
+        // As before, only a stream that had been established is re-established.
+        if (ssePipelineDone) {
+            // pipeline_complete was received: a normal end of stream, not an error.
+            updateSSEStatus("connected", "✅ " + t("sse.done"));
+            return;
+        }
+        const shouldRetry = sseWasOpen && sseReconnectAttempts < SSE_MAX_RECONNECT_ATTEMPTS;
+        authFetch(`${API_BASE}/${encodeURIComponent(runId)}/summary`)
+            .catch(() => null)
+            .then(() => {
+                if (authRequired || sseConnected || sseSource) return;
+                if (!shouldRetry) {
+                    updateSSEStatus("", "⚠️ " + t("sse.disconnected"));
+                    return;
+                }
+                sseReconnectAttempts++;
+                const delay = Math.min(1000 * Math.pow(2, sseReconnectAttempts - 1), 30000);
+                updateSSEStatus("", "⚠️ " + t("sse.reconnecting"));
+                sseReconnectTimer = setTimeout(() => {
+                    sseReconnectTimer = null;
+                    if (sseConnected || authRequired) return;
+                    addSystemMessage(`🔄 ${t('sse.reconnectAttempt', {n: sseReconnectAttempts})}`);
+                    connectSSE(null, true);
+                }, delay);
+            });
+    }
+
     function disconnectSSE() {
+        if (sseReconnectTimer) {
+            clearTimeout(sseReconnectTimer);
+            sseReconnectTimer = null;
+        }
+        sseReconnectAttempts = 0;
+        sseWasOpen = false;
         if (sseSource) {
             sseSource.close();
             sseSource = null;
@@ -3514,6 +3883,9 @@
             case 'pipeline_complete':
                 addSystemMessage('🏁 ' + t('sse.pipelineComplete'));
                 updateSSEStatus('connected', '✅ ' + t('sse.done'));
+                // The run is over: the server ends the stream now, and the page
+                // must not reconnect to it (handleSSEError checks this flag).
+                ssePipelineDone = true;
                 break;
 
             // ── Phase 1: Gap Scan ──
@@ -3580,6 +3952,15 @@
                 break;
             case 'phase_5_error':
                 addPhaseCard('5', t('phase.p5'), data, 'error');
+                // A failed clause gets no verification_complete: mark it here
+                // so the live view does not keep waiting for it.
+                if (data.clause_id) {
+                    addSystemMessage(tOr('sse.debateIncomplete', {
+                        clause_id: data.clause_id,
+                        rounds: data.rounds_completed != null ? data.rounds_completed : '?',
+                        error: data.error || t('ui.unknownError'),
+                    }, `🚫 ${data.clause_id}: debate incomplete — ${data.error || ''}`), '5');
+                }
                 break;
 
             // ── Phase 5 sub-events (Analyzer/Verifier debate) ──
@@ -3592,7 +3973,13 @@
                         selected_regulations: data.selected_regulations || []
                     };
                 }
-                addSystemMessage(`🔄 ${t('sse.startCrossExam')}: ${data.clause_id} — ${data.clause_title || ''}`, '5');
+                {
+                    const _extra = [];
+                    if (data.rule_verdict) _extra.push(tOr('verdictInfo.ruleVerdictShort', { verdict: RV.verdictText(data.rule_verdict, t) }, ''));
+                    const _hits = Array.isArray(data.cross_doc_hits) ? data.cross_doc_hits.length : Number(data.cross_doc_hits) || 0;
+                    if (_hits > 0) _extra.push(tOr('sse.crossDocHits', { n: _hits }, String(_hits)));
+                    addSystemMessage(`🔄 ${t('sse.startCrossExam')}: ${data.clause_id} — ${data.clause_title || ''}${_extra.length ? ` (${_extra.join('; ')})` : ''}`, '5');
+                }
                 break;
             case 'round_start':
                 addRoundDivider(data.round, '5');
@@ -3605,14 +3992,33 @@
                 break;
             case 'round_end': {
                 const resultText = data.agreed ? '✅ ' + t('sse.round_agreed') : '❌ ' + t('sse.round_disagreed');
-                addSystemMessage(`${resultText} (${data.clause_id})`, '5');
+                const _sides = (data.analyzer_verdict || data.verifier_verdict)
+                    ? ' — ' + tOr('verdictInfo.debateLine', {
+                        analyzer: data.analyzer_verdict ? RV.verdictText(data.analyzer_verdict, t) : tOr('verdictInfo.noProposal', null, '—'),
+                        verifier: data.verifier_verdict ? RV.verdictText(data.verifier_verdict, t) : tOr('verdictInfo.noProposal', null, '—'),
+                    }, '')
+                    : '';
+                addSystemMessage(`${resultText} (${data.clause_id})${_sides}`, '5');
                 break;
             }
-            case 'verification_complete':
-                addSystemMessage(data.agreed
+            case 'verification_complete': {
+                let _doneMsg = data.agreed
                     ? t('sse.verification_complete_agreed', {clause_id: data.clause_id}) || `🏁 Clause ${data.clause_id} complete — ✅ Agreed`
-                    : t('sse.verification_complete_flagged', {clause_id: data.clause_id}) || `🏁 Clause ${data.clause_id} complete — 🚩 RA Review Required`, '5');
+                    : t('sse.verification_complete_flagged', {clause_id: data.clause_id}) || `🏁 Clause ${data.clause_id} complete — 🚩 RA Review Required`;
+                // Verdict proposal + write-back outcome (debate_verdict when sent)
+                const _dv = (data.debate_verdict && typeof data.debate_verdict === 'object')
+                    ? data.debate_verdict
+                    : ((data.analyzer_verdict || data.verifier_verdict || data.writeback_gate)
+                        ? {
+                            analyzer: data.analyzer_verdict, verifier: data.verifier_verdict,
+                            agreed: data.agreed, proposed: data.proposed_verdict,
+                            applied: data.writeback_applied, gate: data.writeback_gate,
+                        }
+                        : null);
+                if (_dv) _doneMsg += ' — ' + RV.debateSummary(_dv, t).text;
+                addSystemMessage(_doneMsg, '5');
                 break;
+            }
 
             case 'verification_skipped':
                 addSystemMessage(`⏭ ${`🏁 Clause ${data.clause_id} skipped`} (${data.reason === 'time_budget' ? 'Time budget exhausted' : 'Token budget exhausted'})`, '5');
@@ -3633,7 +4039,7 @@
 
             // ── Control events ──
             case 'complete':
-                addSystemMessage(`🏁 ${t('sse.complete')} — ${t('detail.verdict')}: ${data.verdict || '—'} ${data.flagged ? '🚩' + t('ui.raReviewRequired') : ''}`);
+                addSystemMessage(`🏁 ${t('sse.complete')} — ${t('detail.verdict')}: ${data.verdict ? RV.verdictText(data.verdict, t) : RV.DASH}${data.verdict && !RV.isKnownVerdict(data.verdict) ? ` (${data.verdict})` : ''} ${data.flagged ? '🚩' + t('ui.raReviewRequired') : ''}`);
                 updateSSEStatus('connected', '✅ ' + t('sse.complete'));
                 break;
             case 'error':
@@ -3758,10 +4164,10 @@
                 const riskRows = data.risk_details.map(d => {
                     const stats = d.evidence_stats || {};
                     return `<tr>
-                        <td style="font-weight:600">${escapeHtml(d.clause_id || '')}</td>
-                        <td>${escapeHtml(d.gap_severity ? t('gap.' + d.gap_severity) : '')}</td>
-                        <td>${escapeHtml(d.risk_level ? t('risk.' + d.risk_level) : '')}</td>
-                        <td><span class="verdict-badge verdict-${(d.verdict || '').toLowerCase().replace(/\s+/g, '-')}">${escapeHtml(d.verdict ? t('verdict.' + d.verdict) : '')}</span></td>
+                        <td style="font-weight:600">${escapeHtml(d.clause_id || RV.DASH)}</td>
+                        <td>${escapeHtml(d.gap_severity ? tOr('gap.' + d.gap_severity, null, d.gap_severity) : RV.DASH)}</td>
+                        <td>${escapeHtml(d.risk_level ? tOr('risk.' + d.risk_level, null, d.risk_level) : RV.DASH)}</td>
+                        <td>${getVerdictBadge(d.verdict, "", "", false)}</td>
                         <td>${stats.found_adequate || 0}/${stats.total || 0}</td>
                     </tr>`;
                 }).join('');
@@ -3792,6 +4198,18 @@
                 if (data.total_agreed !== undefined) {
                     summary.push(`${t('ui.agreed')}: ${data.total_agreed} | ${t('table.flags')}: ${data.total_flagged || 0}`);
                 }
+                // Phase 5: clauses whose debate failed + verdict write-backs
+                if (data.total_failed) {
+                    const _ids = Array.isArray(data.failed_clause_ids) && data.failed_clause_ids.length
+                        ? ` (${data.failed_clause_ids.join(', ')})` : '';
+                    summary.push(escapeHtml(tOr('sse.failedClauses', { n: data.total_failed }, `Debate failed: ${data.total_failed}`) + _ids));
+                }
+                if (data.total_writebacks !== undefined || data.total_writeback_suggestions !== undefined) {
+                    summary.push(escapeHtml(tOr('sse.writebacks', {
+                        n: data.total_writebacks || 0,
+                        m: data.total_writeback_suggestions || 0,
+                    }, `Written back: ${data.total_writebacks || 0}`)));
+                }
                 if (data.usage) {
                     summary.push(`Token: ${(data.usage.total_tokens || 0).toLocaleString()}`);
                 }
@@ -3809,12 +4227,25 @@
             bodyHtml = `<div style="color:#dc2626">${escapeHtml(data.error || t('ui.unknownError'))}</div>`;
         }
 
+        // Phase 1 sends long documents in clause batches and records when the
+        // document had to be cut to fit the model — never hide either.
+        const batchTag = (Number(data.batch_count) > 1)
+            ? `<span class="card-tag card-tag-batch">${escapeHtml(tOr('sse.batch', { i: data.batch_index || '?', n: data.batch_count }, `Batch ${data.batch_index || '?'}/${data.batch_count}`))}</span>`
+            : '';
+        if (data.content_truncated) {
+            bodyHtml = `<div class="verdict-info-unverified" style="margin-bottom:6px">${escapeHtml(tOr('sse.contentTruncated', {
+                sent: data.content_chars_sent != null ? Number(data.content_chars_sent).toLocaleString() : '?',
+                total: data.content_chars_total != null ? Number(data.content_chars_total).toLocaleString() : '?',
+            }, 'Document truncated'))}</div>` + bodyHtml;
+        }
+
         card.innerHTML = `
             <div class="crossexam-card-header">
                 <span class="phase-badge phase-${phaseNum}">P${phaseNum}</span>
                 <span class="card-status-text">${statusIcon} ${phaseName}</span>
                 ${docInfo ? `<span class="card-tag card-tag-doc" title="${t('table.document')}">📄 ${escapeHtml(docInfo)}</span>` : ''}
                 ${clauseIds ? `<span class="card-tag card-tag-clause" title="ISO 13485 ${t('table.clause')}">§ ${escapeHtml(clauseIds)}</span>` : ''}
+                ${batchTag}
                 ${data.evidence_summary ? `<span class="card-tag card-tag-evidence" title="${t('sse.evidenceStats')}">🔍 ${data.evidence_summary.found || 0}/${(data.evidence_summary.found || 0) + (data.evidence_summary.not_found || 0) + (data.evidence_summary.inadequate || 0)}</span>` : ''}
                 ${data.usage ? `<span class="card-tag card-tag-token" title="${t('card.tokenUsage')}">⚡ ${((data.usage.total_tokens || 0) / 1000).toFixed(1)}k</span>` : ''}
                 <span class="card-timestamp">${now}</span>
@@ -4081,7 +4512,7 @@
 
         if (cmd === "/standards") {
             try {
-                const resp = await fetch("/api/report/standards/list");
+                const resp = await authFetch("/api/report/standards/list");
                 const data = await resp.json();
                 let html = `<strong>${t('cmd.opt.standards')} (${data.standards.length}):</strong><br>`;
                 for (const std of data.standards) {
@@ -4112,7 +4543,7 @@
             }
             const [, standardId, clauseName, oldClause, newClause] = adjustMatch;
             try {
-                const resp = await fetch("/api/report/standards/adjust", {
+                const resp = await authFetch("/api/report/standards/adjust", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
@@ -4615,7 +5046,7 @@
             if (cmd === '/standards') {
                 // Delegate to existing handler via crossexam
                 try {
-                    const resp = await fetch('/api/report/standards/list');
+                    const resp = await authFetch('/api/report/standards/list');
                     const data = await resp.json();
                     let msg = `${t('cmd.opt.standards')} (${data.standards.length}):\n`;
                     for (const std of data.standards) {
@@ -4708,7 +5139,13 @@
                     audit_type: auditType,
                     feedback_text: feedbackText,
                 });
-                if (result.re_evaluation) {
+                if (result.re_evaluation && result.re_evaluation.failed) {
+                    // The feedback itself was saved; only the re-evaluation failed.
+                    showToast(
+                        `${t('toast.feedbackSaved')}: ${result.re_evaluation.error || ''}`,
+                        'error', 8000
+                    );
+                } else if (result.re_evaluation) {
                     const reeval = result.re_evaluation;
                     showToast(
                         t('toast.feedbackReEvalSuccess', {score: auditType === 'daily' ? reeval.overall_score : `Dim A: ${reeval.avg_dim_a}, Dim B: ${reeval.avg_dim_b}`}),
@@ -4767,7 +5204,7 @@
         const newText = prompt(t('ui.enterNewFeedback'));
         if (!newText) return;
         try {
-            const resp = await fetch(`${API_BASE}/daily-audit/feedback/${feedbackId}`, {
+            const resp = await authFetch(`${API_BASE}/daily-audit/feedback/${feedbackId}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ feedback_text: newText }),
@@ -4786,7 +5223,7 @@
     async function deleteFeedback(feedbackId, tab) {
         if (!confirm(t('confirm.deleteFeedback'))) return;
         try {
-            const resp = await fetch(`${API_BASE}/daily-audit/feedback/${feedbackId}`, {
+            const resp = await authFetch(`${API_BASE}/daily-audit/feedback/${feedbackId}`, {
                 method: 'DELETE',
                 headers: { 'Content-Type': 'application/json' },
             });

@@ -7,7 +7,8 @@ Replaces the one-shot LLM black-box with a structured Phase 0→6 pipeline.
 
 Modules:
   - state:              Core data structures (PipelineState, RowState, etc.)
-  - compliance_rules:   Predefined audit checklist (71 ISO 13485 clauses)
+  - compliance_rules:   Predefined audit checklist (the 67 leaf clauses of ISO 13485:2016)
+  - clause_numbering:   ISO 13485:2016 clause list + legacy-id translation
   - risk_matrix:        Deterministic risk engine (audit_impact × gap_severity)
   - comparison_table:   One big comparison table storage + querying
   - data_quality:       Phase 0 — Data Quality Gate
@@ -41,12 +42,17 @@ from src.analysis.risk_matrix import (
     GapSeverity,
     AuditImpact,
     Verdict,
+    VerdictBasis,
+    EvidenceStatus,
     assess_risk,
     determine_gap_severity,
+    evaluate_evidence,
     risk_to_verdict,
+    verdict_to_risk,
     RISK_MATRIX,
     RISK_LEVEL_DISPLAY,
     VERDICT_DISPLAY,
+    VERDICT_BASIS_DISPLAY,
 )
 
 # Comparison table
@@ -87,12 +93,17 @@ __all__ = [
     "GapSeverity",
     "AuditImpact",
     "Verdict",
+    "VerdictBasis",
+    "EvidenceStatus",
     "assess_risk",
     "determine_gap_severity",
+    "evaluate_evidence",
     "risk_to_verdict",
+    "verdict_to_risk",
     "RISK_MATRIX",
     "RISK_LEVEL_DISPLAY",
     "VERDICT_DISPLAY",
+    "VERDICT_BASIS_DISPLAY",
     # Comparison table
     "ComparisonTable",
     "build_initial_rows",
@@ -141,14 +152,17 @@ def get_regulation_text(
         all_docs = store.list_documents(status="active")
 
         for doc in all_docs:
-            title = doc.get("title", "").lower()
+            # A stored document without a title (None) must not abort the whole lookup.
+            title = (doc.get("title") or "").lower()
             standard_name = standard.replace("_", " ").lower()
             if standard_name in title or standard_name.replace(" ", "") in title:
                 full_doc = store.get_document(doc.get("doc_id", ""))
                 if full_doc and full_doc.get("content"):
                     content = full_doc["content"]
+                    # (?!\.?\d): "4.1" must not match the "4.1." of a "4.1.1"
+                    # heading (nor "4.10") — that returned the wrong clause text.
                     clause_pattern = _re.compile(
-                        rf"(?:^|\n)(?:#+\s*)?{_re.escape(clause_id)}[\s.、]",
+                        rf"(?:^|\n)(?:#+\s*)?{_re.escape(clause_id)}(?!\.?\d)[\s.、]",
                         _re.MULTILINE,
                     )
                     match = clause_pattern.search(content)

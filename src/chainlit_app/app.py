@@ -74,6 +74,10 @@ from typing import Optional
 
 from werkzeug.utils import secure_filename
 
+# Module logger.  The background RAG-ingest helpers used ``logger`` without it
+# ever being defined, so their own error handlers raised NameError.
+logger = logging.getLogger(__name__)
+
 # Session logging: persist Chainlit app output to logs/chainlit/
 _chainlit_log_dir = Path(__file__).parent.parent.parent / "logs" / "chainlit"
 _chainlit_log_dir.mkdir(parents=True, exist_ok=True)
@@ -617,12 +621,16 @@ from src.chainlit_app.handlers.common import (
     get_provider_id_from_display,
     setup_api_key,
     test_llm_connection,
+    run_coroutine_in_background,
+    current_user_id,
+    redact_api_key,
 )
 from src.llm_providers import (
     DEFAULT_PROVIDERS,
     create_provider_manager,
     auto_update_models,
     load_cached_models,
+    remember_user_api_key,
 )
 from src.storage.markdown_storage import POC_DOCUMENT_LIMIT  # noqa: F401 (re-exported)
 from src.services.markdown_store_service import (
@@ -2692,13 +2700,128 @@ async def chat_profile():
 # ============================================================
 
 
+# Keys shorter than this are masked completely: revealing a 4-character
+# suffix of a short key would disclose a large share of it.
+_MASK_MIN_LEN_FOR_SUFFIX = 12
+
+
 def _mask_api_key(api_key: str) -> str:
-    """Mask API key, showing only last 4 characters."""
+    """Mask an API key for display: at most the last 4 characters are shown.
+
+    Keys shorter than ``_MASK_MIN_LEN_FOR_SUFFIX`` are fully masked.  The
+    result always contains "••••", which ``on_settings_update`` uses to tell
+    an untouched masked field from a newly typed key.
+    """
     if not api_key:
         return ""
-    if len(api_key) <= 4:
-        return "••••"
-    return "••••••••" + api_key[-4:]
+    key = str(api_key).strip()
+    if len(key) < _MASK_MIN_LEN_FOR_SUFFIX:
+        return "••••••••"
+    return "••••••••" + key[-4:]
+
+
+def _api_key_visibility_notice(show: bool, api_key: str, lang: str) -> str:
+    """Chat confirmation for the ShowApiKey switch — masked key only."""
+    from src.chainlit_app.lang_config import lang_key as _lang_key
+
+    masked = _mask_api_key(api_key)
+    texts = {
+        True: {
+            "zh": "🔓 API Key 已在「設定」面板的 API Key 欄位中顯示（{m}）。完整金鑰不會出現在對話中。",
+            "en": "🔓 The API key is now shown in the API Key field of the Settings panel ({m}). The full key is never posted in the chat.",
+            "ja": "🔓 API キーを設定パネルの API Key 欄に表示しました（{m}）。完全なキーはチャットに表示されません。",
+        },
+        False: {
+            "zh": "🔒 API Key 已隱藏（{m}）。",
+            "en": "🔒 The API key is hidden again ({m}).",
+            "ja": "🔒 API キーを再び非表示にしました（{m}）。",
+        },
+    }
+    return texts[bool(show)][_lang_key(lang)].format(m=masked)
+
+
+def _session_api_key() -> str:
+    """The API key entered in THIS chat session ('' if none).
+
+    The Chainlit user session is the only per-user store for the key; it is
+    never written to ``os.environ`` (shared by every user of the server).
+    """
+    return (cl.user_session.get("api_key", "") or "").strip()
+
+
+def _bind_session_api_key(provider_id: Optional[str] = None) -> tuple[str, str]:
+    """Bind this session's API key to the current execution context.
+
+    Every Chainlit handler invocation runs in its own context, so a key bound
+    in ``on_settings_update`` is not visible in a later ``on_message``.  Code
+    paths that reach LLM code which builds its own manager call this first;
+    ``asyncio.to_thread`` / tasks started afterwards inherit the binding.
+
+    Returns ``(provider_id, api_key)``.
+    """
+    pid = provider_id or cl.user_session.get("provider_id", "") or "ollama"
+    key = _session_api_key()
+    if key:
+        key = setup_api_key(pid, key)
+    return pid, key
+
+
+def _settings_owner_id() -> str:
+    """Settings-file id of the authenticated user ('' when auth is disabled).
+
+    ``load_user_settings()`` without an id restores the LAST active user's
+    file, and the name-based id is just the self-declared Eira name — so a
+    saved API key could be restored into somebody else's session.  With
+    authentication the file is keyed by the login identity instead (hashed,
+    so the identifier never becomes a path component).
+    """
+    from src.config import AUTH_ENABLED
+
+    if not AUTH_ENABLED:
+        return ""
+    ident = current_user_id()
+    if not ident:
+        return ""
+    import hashlib as _hashlib
+
+    return "auth-" + _hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
+
+
+def _persist_user_settings(**kwargs) -> None:
+    """``save_user_settings`` with per-user separation of the API key.
+
+    * auth enabled  → saved in the authenticated user's own settings file;
+    * auth disabled → there is no identity to tie a key to, so the key is
+      not persisted at all (provider / model / language / name still are).
+    """
+    owner = _settings_owner_id()
+    if owner:
+        kwargs["user_id"] = owner
+    else:
+        kwargs["api_key"] = ""
+    save_user_settings(**kwargs)
+
+
+def _load_session_user_settings() -> dict:
+    """Saved settings for this session's user; never another user's API key."""
+    owner = _settings_owner_id()
+    saved = load_user_settings(owner) if owner else load_user_settings()
+    if not owner and saved:
+        # Auth disabled: the file is whichever session saved last — the key
+        # in it cannot be attributed to the current user.
+        saved = dict(saved)
+        saved["api_key"] = ""
+    return saved or {}
+
+
+def _session_llm_manager(provider_id: Optional[str] = None):
+    """Create an LLM manager that carries this session's own API key.
+
+    The key is captured by the manager, so ``manager.completion`` keeps using
+    it when handed to worker threads or background tasks.
+    """
+    pid, key = _bind_session_api_key(provider_id)
+    return create_provider_manager(pid, api_key=key or None)
 
 
 def build_chat_settings(
@@ -2844,9 +2967,13 @@ async def on_settings_update(settings):
     provider_id = get_provider_id_from_display(provider_name)
     selected_model = settings.get("Model", "default")
 
-    # Update API key in environment
+    # Bind the key to this session's context + register it for this user
+    # (never os.environ, which every user of the server shares).
     if api_key:
-        setup_api_key(provider_id, api_key)
+        api_key = setup_api_key(provider_id, api_key)
+    elif not DEFAULT_PROVIDERS.get(provider_id, {}).get("is_local"):
+        # Key field cleared: report routes must stop using the old key too.
+        remember_user_api_key(current_user_id(), provider_id, "")
 
     # Check if provider changed — need to refresh model list
     prev_provider_id = cl.user_session.get("provider_id", "")
@@ -2874,12 +3001,13 @@ async def on_settings_update(settings):
             current_language=language_display,
         ).send()
         if show_toggled and api_key:
-            if show_api_key:
-                await cl.Message(content=f"🔓 API Key: `{api_key}`").send()
-            else:
-                await cl.Message(
-                    content=f"🔒 API Key: `{_mask_api_key(api_key)}`"
-                ).send()
+            # Never echo the key into the chat: messages are kept in the
+            # conversation history.  "Show" only un-masks the ApiKey field of
+            # this user's own settings panel (re-sent above); the chat gets a
+            # confirmation with the masked form.
+            await cl.Message(
+                content=_api_key_visibility_notice(show_api_key, api_key, lang_code)
+            ).send()
         if language_changed:
             await cl.Message(content=t("settings.language_changed")).send()
             # Re-send welcome/instructions in the new language
@@ -2904,7 +3032,7 @@ async def on_settings_update(settings):
             await cl.Message(content=welcome).send()
         # Persist language/show_api_key changes immediately — the save_user_settings call
         # at the end of this function is unreachable from this early-return path.
-        save_user_settings(
+        _persist_user_settings(
             user_name=cl.user_session.get("user_name", ""),
             provider_id=cl.user_session.get("provider_id", ""),
             provider_name=cl.user_session.get("provider_name", ""),
@@ -2922,7 +3050,11 @@ async def on_settings_update(settings):
         )
         await update_msg.send()
         try:
-            update_results = await asyncio.to_thread(auto_update_models, [provider_id])
+            # The user's key is passed explicitly — the model-list refresh used
+            # to read it back from os.environ.
+            update_results = await asyncio.to_thread(
+                auto_update_models, [provider_id], api_keys={provider_id: api_key}
+            )
             result = update_results.get(provider_id, {})
             added = result.get("added", [])
             removed = result.get("removed", [])
@@ -2945,7 +3077,9 @@ async def on_settings_update(settings):
                 )
             await update_msg.update()
         except Exception as e:
-            update_msg.content = t("settings.models_update_failed", error=str(e))
+            update_msg.content = t(
+                "settings.models_update_failed", error=redact_api_key(str(e), api_key)
+            )
             await update_msg.update()
         # Force refresh model list after update
         provider_changed = True
@@ -2989,7 +3123,9 @@ async def on_settings_update(settings):
             test_msg.content = connection_result
             await test_msg.update()
         except Exception as e:
-            test_msg.content = t("settings.connection_failed", error=str(e))
+            test_msg.content = t(
+                "settings.connection_failed", error=redact_api_key(str(e), api_key)
+            )
             await test_msg.update()
 
         # Eira greeting flow after LLM connection
@@ -3025,7 +3161,9 @@ async def on_settings_update(settings):
             test_msg.content = connection_result
             await test_msg.update()
         except Exception as e:
-            test_msg.content = t("settings.connection_failed", error=str(e))
+            test_msg.content = t(
+                "settings.connection_failed", error=redact_api_key(str(e), api_key)
+            )
             await test_msg.update()
 
         # Eira greeting flow after LLM connection
@@ -3044,7 +3182,7 @@ async def on_settings_update(settings):
             await cl.Message(content=t("eira.ask_name"), author="Eira").send()
     # Silently persist settings to file for auto-reconnect (no UI feedback)
     _user_name = cl.user_session.get("user_name", "")
-    save_user_settings(
+    _persist_user_settings(
         user_name=_user_name,
         provider_id=cl.user_session.get("provider_id", ""),
         provider_name=cl.user_session.get("provider_name", ""),
@@ -3261,8 +3399,14 @@ async def _daily_audit_background_scheduler():
                     await asyncio.sleep(3600)
                     continue
 
+                # The three steps below make many blocking LLM calls (minutes).
+                # They run in a worker thread: called directly from this
+                # coroutine they froze the whole server — every chat session
+                # and the report page — until the audit had finished.
+
                 # Step 1: Run daily sampling cross-exam (Phase 5 on 20% sample)
-                sampling_record = run_daily_sampling_crossexam(
+                sampling_record = await asyncio.to_thread(
+                    run_daily_sampling_crossexam,
                     llm_completion_fn=llm_fn,
                     model=saved_model,
                     mdsap_enabled=mdsap_on,
@@ -3275,7 +3419,8 @@ async def _daily_audit_background_scheduler():
                     await asyncio.sleep(3600)
                     continue
 
-                result = run_daily_audit(
+                result = await asyncio.to_thread(
+                    run_daily_audit,
                     llm_completion_fn=llm_fn,
                     lang=lang,
                     incomplete_countries=incomplete_countries,
@@ -3292,7 +3437,7 @@ async def _daily_audit_background_scheduler():
 
                 # Auto-trigger meta review if applicable
                 try:
-                    _maybe_auto_trigger_meta_review(llm_fn, lang)
+                    await asyncio.to_thread(_maybe_auto_trigger_meta_review, llm_fn, lang)
                 except Exception as me:
                     _logger.warning(
                         "[DailyAuditScheduler] Meta review auto-trigger failed: %s", me
@@ -3324,21 +3469,44 @@ async def _background_rag_indexing() -> None:
         logger.warning("Background LightRAG graph ingestion failed: %s", exc)
 
 
-async def _background_ingest_single(markdown_path: str, doc_id: str = "") -> None:
-    """Background: add a newly saved markdown document to ChromaDB and LightRAG."""
+async def _background_ingest_single(
+    markdown_path: str, doc_id: str = "", llm_manager=None
+) -> None:
+    """Background: add a newly saved markdown document to ChromaDB and LightRAG.
+
+    Called for a first upload and for every new version (``ingest_document``
+    replaces the previous version's vectors).  ``llm_manager`` is the
+    uploading session's manager (it carries that user's API key) and is used
+    for LightRAG's entity extraction.
+    """
     from pathlib import Path as _Path
     _mp = _Path(markdown_path)
     try:
         from src.services.rag_ingestion import ingest_document
         await ingest_document(_mp)
     except Exception as exc:
-        logger.warning("Single-doc ChromaDB ingest failed (%s): %s", doc_id, exc)
+        logger.warning("Single-doc ChromaDB ingest failed (%s): %s", doc_id, exc, exc_info=True)
     try:
         from src.services.lightrag_service import insert_document
         content = _mp.read_text(encoding="utf-8", errors="replace")
-        await insert_document(doc_id or _mp.stem, content)
+        await insert_document(doc_id or _mp.stem, content, llm_manager=llm_manager)
     except Exception as exc:
-        logger.warning("Single-doc LightRAG ingest failed (%s): %s", doc_id, exc)
+        logger.warning("Single-doc LightRAG ingest failed (%s): %s", doc_id, exc, exc_info=True)
+
+
+def _schedule_document_ingest(
+    markdown_path: str, doc_id: str = "", loop=None, llm_manager=None
+):
+    """Index a saved document in the background; safe from worker threads.
+
+    ``loop`` is the Chainlit main loop captured by the async caller.  See
+    ``handlers.common.run_coroutine_in_background`` for the fallbacks.
+    """
+    return run_coroutine_in_background(
+        lambda: _background_ingest_single(markdown_path, doc_id, llm_manager=llm_manager),
+        loop,
+        description=f"RAG ingest of {doc_id or Path(markdown_path).stem}",
+    )
 
 
 _FRESHNESS_TIMESTAMP_FILE = Path("data/last_freshness_check.json")
@@ -3581,29 +3749,31 @@ async def _run_and_display_daily_audit(
 
     lang = cl.user_session.get("language", DEFAULT_LANG)
     today_str = _date.today().isoformat()
-    daily_path = Path(f"data/daily_audit/daily_{today_str}.json")
 
     _log = logging.getLogger(__name__)
     result = None
 
-    if daily_path.exists():
-        try:
-            from src.analysis.daily_audit import DailyAuditResult
+    # Results are saved as daily_<date>_<HH-MM-SS>.json: looking for
+    # daily_<date>.json never matched, so the audit was offered (and paid
+    # for) again in every session.
+    try:
+        from src.analysis.daily_audit import find_daily_audit_for_date
 
-            _data = json.loads(daily_path.read_text(encoding="utf-8"))
-            result = DailyAuditResult.from_dict(_data)
-            _log.info("Daily audit: loaded cached result for %s", today_str)
-        except Exception as e:
-            _log.warning("Failed to load cached daily audit: %s", e)
-            result = None
+        result = find_daily_audit_for_date(today_str)
+    except Exception as e:
+        _log.warning("Failed to load cached daily audit: %s", e)
+        result = None
+
+    if result is not None:
+        _log.info("Daily audit: loaded cached result for %s", today_str)
     else:
         llm_fn = None
         provider_id = cl.user_session.get("provider_id", "")
         if provider_id:
             try:
-                from src.llm_providers import create_provider_manager
-
-                manager = create_provider_manager(provider_id)
+                # The manager carries this session's own key, so llm_fn keeps
+                # using it in the worker threads below.
+                manager = _session_llm_manager(provider_id)
                 llm_fn = manager.completion
             except Exception as _llm_err:
                 _log.warning("Failed to create LLM fn from session: %s", _llm_err)
@@ -3681,8 +3851,15 @@ async def _run_and_display_daily_audit(
             audit_progress.content = t("daily_audit.completed")
             await audit_progress.update()
         except Exception as e:
+            # A failed model call is a failed audit (DailyAuditError): show
+            # the reason in the user's language instead of a score card.
             _log.error("Daily audit run failed: %s", e)
-            audit_progress.content = f"⚠️ Daily audit failed: {str(e)[:200]}"
+            try:
+                from src.analysis.daily_audit import daily_audit_failure_message
+
+                audit_progress.content = daily_audit_failure_message(e, lang)
+            except Exception:
+                audit_progress.content = f"⚠️ Daily audit failed: {str(e)[:200]}"
             await audit_progress.update()
             return
 
@@ -3828,10 +4005,18 @@ async def _run_and_display_meta_review():
 
     lang = cl.user_session.get("language", DEFAULT_LANG)
 
-    # Get LLM function
-    from src.analysis.report_api import _get_llm_completion_fn_standalone
+    # Get LLM function: prefer this session's provider + own API key; the
+    # standalone fallback only knows the server's default key.
+    llm_fn = None
+    if cl.user_session.get("provider_id", ""):
+        try:
+            llm_fn = _session_llm_manager().completion
+        except Exception as _llm_err:
+            logger.warning("Failed to create LLM fn from session: %s", _llm_err)
+    if llm_fn is None:
+        from src.analysis.report_api import _get_llm_completion_fn_standalone
 
-    llm_fn = _get_llm_completion_fn_standalone()
+        llm_fn = _get_llm_completion_fn_standalone()
     if llm_fn is None:
         # Can't run meta review without LLM, but maybe cached result exists
         from src.analysis.daily_audit import get_latest_meta_review
@@ -4017,24 +4202,33 @@ async def on_chat_start():
     async with _regulatory_scheduler_lock:
         if not _regulatory_scheduler_started:
             _regulatory_scheduler_started = True
-            asyncio.create_task(_regulatory_background_scheduler())
+            # Strong reference + logged failure (the loop only keeps a weak
+            # reference to tasks) — see run_coroutine_in_background.
+            run_coroutine_in_background(
+                _regulatory_background_scheduler, description="regulatory scheduler"
+            )
 
     # Start background daily audit scheduler (first user only)
     global _daily_audit_scheduler_started
     async with _daily_audit_scheduler_lock:
         if not _daily_audit_scheduler_started:
             _daily_audit_scheduler_started = True
-            asyncio.create_task(_daily_audit_background_scheduler())
+            run_coroutine_in_background(
+                _daily_audit_background_scheduler, description="daily audit scheduler"
+            )
 
     # Wire P1-1/P1-2 background RAG indexing (first user only)
     global _rag_indexing_started
     async with _rag_indexing_lock:
         if not _rag_indexing_started:
             _rag_indexing_started = True
-            asyncio.create_task(_background_rag_indexing())
+            run_coroutine_in_background(
+                _background_rag_indexing, description="startup RAG indexing"
+            )
 
-    # Check for saved user settings (auto-reconnect)
-    saved = load_user_settings()
+    # Check for saved user settings (auto-reconnect).  Only this user's own
+    # file; with auth disabled no saved API key is restored (see helper).
+    saved = _load_session_user_settings()
 
     # Initialize session state
     provider_choices = get_provider_choices()
@@ -4085,9 +4279,9 @@ async def on_chat_start():
     cl.user_session.set("signature_detection_enabled", True)  # Default: enabled
     cl.user_session.set("sig_detection_asked", False)
 
-    # If we have saved settings with API key, set it up
+    # If we have saved settings with API key, bind it to this session's user
     if restored_api_key and default_provider_id != "ollama":
-        setup_api_key(default_provider_id, restored_api_key)
+        restored_api_key = setup_api_key(default_provider_id, restored_api_key)
 
     # Send settings (with restored values if available)
     if saved and saved.get("provider_id"):
@@ -4390,7 +4584,7 @@ async def on_chat_end():
         # Save user settings on disconnect
         user_name = cl.user_session.get("user_name", "")
         if user_name:
-            save_user_settings(
+            _persist_user_settings(
                 user_name=user_name,
                 provider_id=cl.user_session.get("provider_id", ""),
                 provider_name=cl.user_session.get("provider_name", ""),
@@ -5298,15 +5492,36 @@ async def _ask_product_docs_upload() -> Optional[str]:
 
     await cl.Message(content=t("ui.processing_product_docs", count=len(files))).send()
 
+    # OCR fallback (scanned PDFs / images) must use the user's provider, model
+    # and own API key — process_document() without a manager would fall back
+    # to the server's default provider.
+    try:
+        _ocr_manager = _session_llm_manager()
+    except Exception as _mgr_err:
+        logger.warning("Product docs: could not create session LLM manager: %s", _mgr_err)
+        _ocr_manager = None
+    _ocr_model = cl.user_session.get("model_name", "") or ""
+
     success_count = 0
     for f in files:
         try:
-            result = process_document(f.path)
-            if result and result.get("success") and result.get("content"):
+            # OCR / conversion is blocking (seconds to minutes per file): run it
+            # in a worker thread so the server keeps answering other sessions.
+            result = await asyncio.to_thread(
+                process_document, f.path, _ocr_manager, model_name=_ocr_model
+            )
+            # OCRResult carries the text as markdown_content / text_content —
+            # it has no "content" key, so the OCR output used to be discarded.
+            _ocr_text = (
+                (result.get("markdown_content") or result.get("text_content") or "")
+                if result
+                else ""
+            )
+            if result and result.get("success") and _ocr_text:
                 save_result = product_store.save_document(
                     session_id=session_id,
                     filename=f.name,
-                    content=result["content"],
+                    content=_ocr_text,
                     original_path=f.path,
                 )
                 if save_result.get("success"):
@@ -5348,7 +5563,9 @@ def _get_session_provider_info() -> dict:
     """Return current provider runtime info from the active Chainlit session."""
     try:
         provider_id = cl.user_session.get("provider_id", "ollama")
-        manager = create_provider_manager(provider_id)
+        # Metadata only (no model call); the session key is still passed so no
+        # manager in this module is built without the user's own key.
+        manager = create_provider_manager(provider_id, api_key=_session_api_key() or None)
         info = manager.get_provider_runtime_info()
     except Exception:
         info = {}
@@ -5623,8 +5840,8 @@ async def handle_regulatory_list():
     assessment = ""
     pipeline_result = None
     try:
-        setup_api_key(provider_id, api_key)
-        manager = create_provider_manager(provider_id)
+        api_key = setup_api_key(provider_id, api_key)
+        manager = create_provider_manager(provider_id, api_key=api_key or None)
         if provider_id != "ollama":
             manager.disable_fallback = True
 
@@ -6679,8 +6896,8 @@ async def handle_regulatory_update_rescan(selected_regions: list):
             _model_name = cl.user_session.get("model_name", "default")
             _api_key = cl.user_session.get("api_key", "").strip()
             if _provider_id and _model_name and (_provider_id == "ollama" or _api_key):
-                setup_api_key(_provider_id, _api_key)
-                _manager = create_provider_manager(_provider_id)
+                _api_key = setup_api_key(_provider_id, _api_key)
+                _manager = create_provider_manager(_provider_id, api_key=_api_key or None)
                 if _provider_id != "ollama":
                     _manager.disable_fallback = True
 
@@ -6843,8 +7060,8 @@ async def handle_regulatory_update_rescan(selected_regions: list):
     api_key = cl.user_session.get("api_key", "").strip()
     try:
         if provider_id and model_name and (provider_id == "ollama" or api_key):
-            setup_api_key(provider_id, api_key)
-            manager = create_provider_manager(provider_id)
+            api_key = setup_api_key(provider_id, api_key)
+            manager = create_provider_manager(provider_id, api_key=api_key or None)
             if provider_id != "ollama":
                 manager.disable_fallback = True
 
@@ -8376,9 +8593,9 @@ async def handle_file_upload(files):
     succeeded = []
     failed = []
 
-    # Pre-fetch session data for thread-safe access
-    provider_id = cl.user_session.get("provider_id", "ollama")
-    api_key = cl.user_session.get("api_key", "").strip()
+    # Pre-fetch session data for thread-safe access.  Binding the key here
+    # (context + per-user registry) lets the worker threads below inherit it.
+    provider_id, api_key = _bind_session_api_key()
     model_name = cl.user_session.get("model_name", "")
 
     # Initial progress message
@@ -8409,6 +8626,8 @@ async def handle_file_upload(files):
         lang = cl.user_session.get("language", DEFAULT_LANG)
         # Get signature detection setting from session
         sig_enabled = cl.user_session.get("signature_detection_enabled", True)
+        # The worker thread has no event loop of its own: hand it this one so
+        # it can schedule the background ChromaDB/LightRAG ingestion here.
         result = await asyncio.to_thread(
             process_uploaded_file_sync,
             file_el,
@@ -8417,6 +8636,7 @@ async def handle_file_upload(files):
             model_name,
             lang,
             sig_enabled,
+            main_loop=asyncio.get_running_loop(),
         )
 
         if result["success"]:
@@ -8619,8 +8839,8 @@ async def handle_file_upload(files):
                 api_key_val = cl.user_session.get("api_key", "").strip()
                 model_name = cl.user_session.get("model_name", "")
 
-                setup_api_key(provider_id, api_key_val)
-                manager = create_provider_manager(provider_id)
+                api_key_val = setup_api_key(provider_id, api_key_val)
+                manager = create_provider_manager(provider_id, api_key=api_key_val or None)
 
                 diff_prompt = t(
                     "version.diff_prompt",
@@ -8709,11 +8929,17 @@ def process_uploaded_file_sync(
     model_name: str = "",
     lang: str = "zh-TW",
     signature_detection_enabled: bool = True,
+    main_loop=None,
 ):
     """Synchronous wrapper for file processing (runs in thread).
 
     NOTE: cl.user_session is NOT accessible from a thread context.
     All session data must be passed as parameters.
+
+    ``main_loop`` is the caller's running event loop.  This function runs in a
+    worker thread without an event loop, so background work (indexing the
+    saved document) must be scheduled onto ``main_loop`` — never with
+    ``asyncio.create_task`` here.
     """
     from src.chainlit_app.i18n import I18N
 
@@ -8791,10 +9017,14 @@ def process_uploaded_file_sync(
             "signatures": [],
         }
 
-    setup_api_key(provider_id, api_key)
+    # The session key is handed down by the async caller (which already
+    # registered it for the user): bind it to this worker thread's context for
+    # code that builds its own manager, and give it to our manager directly.
+    # user_id="" — no registry write from a worker thread.
+    api_key = setup_api_key(provider_id, api_key, user_id="")
 
     try:
-        llm_manager = create_provider_manager(provider_id)
+        llm_manager = create_provider_manager(provider_id, api_key=api_key or None)
         if provider_id != "ollama":
             llm_manager.disable_fallback = True
     except Exception as e:
@@ -8972,11 +9202,16 @@ def process_uploaded_file_sync(
     )
 
     if save_result.get("success"):
-        # Background: index new document into ChromaDB + LightRAG (P1-1/P1-2)
+        # Background: index new document into ChromaDB + LightRAG (P1-1/P1-2).
+        # Scheduled on the main loop (this is a worker thread); a failure is
+        # logged by the helper and never breaks the upload.
         _md_path = save_result.get("path")
         if _md_path:
-            asyncio.create_task(
-                _background_ingest_single(_md_path, save_result.get("doc_id", ""))
+            _schedule_document_ingest(
+                _md_path,
+                save_result.get("doc_id", ""),
+                main_loop,
+                llm_manager=llm_manager,
             )
         return {
             "success": True,
@@ -9054,6 +9289,21 @@ async def _execute_version_update(confirmer_name: str):
         )
 
         if result["success"]:
+            # Index the new version too (not only first uploads): the ingest
+            # replaces the previous version's vectors.  Never let an indexing
+            # problem break the confirmed version update.
+            if result.get("path"):
+                try:
+                    _ingest_manager = _session_llm_manager()
+                except Exception as _mgr_err:
+                    logger.warning("Version-update ingest: no LLM manager (%s)", _mgr_err)
+                    _ingest_manager = None
+                _schedule_document_ingest(
+                    result["path"],
+                    doc_info.get("doc_id", ""),
+                    asyncio.get_running_loop(),
+                    llm_manager=_ingest_manager,
+                )
             audit_log.create_record(
                 action="document_version_updated",
                 document_id=doc_info.get("doc_id"),
@@ -9179,10 +9429,10 @@ async def chat_with_llm(message_text: str, profile: str):
     model_name = cl.user_session.get("model_name", "default")
     api_key = cl.user_session.get("api_key", "").strip()
 
-    setup_api_key(provider_id, api_key)
+    api_key = setup_api_key(provider_id, api_key)
 
     try:
-        manager = create_provider_manager(provider_id)
+        manager = create_provider_manager(provider_id, api_key=api_key or None)
         # Disable fallback chain when user explicitly selected a provider
         if provider_id != "ollama":
             manager.disable_fallback = True
@@ -9240,7 +9490,11 @@ async def chat_with_llm(message_text: str, profile: str):
     # Augment with LightRAG knowledge graph (P1-2)
     try:
         from src.services.lightrag_graph import graph_query
-        _graph_ans = await graph_query(message_text, auto_ingest=False)
+        from src.services.lightrag_service import llm_manager_scope
+
+        # LightRAG answers with this session's manager (user's own key).
+        with llm_manager_scope(manager):
+            _graph_ans = await graph_query(message_text, auto_ingest=False)
         if _graph_ans:
             db_context += f"\n\n---\n\n**[Knowledge Graph]**\n{_graph_ans}"
     except Exception:
@@ -9725,7 +9979,9 @@ def _web_search_sync(query: str, max_results: int = 10) -> list:
         """Normalise URL for dedup: strip scheme, trailing slash, www., query."""
         try:
             p = urlparse(url)
-            host = p.netloc.lower().lstrip("www.")
+            # removeprefix, not lstrip: lstrip("www.") strips a character SET
+            # ("web.example.com" -> "eb.example.com").
+            host = p.netloc.lower().removeprefix("www.")
             path = p.path.rstrip("/")
             return f"{host}{path}"
         except Exception:
@@ -10060,10 +10316,10 @@ async def chat_with_llm_web(message_text: str, profile: str):
     model_name = cl.user_session.get("model_name", "default")
     api_key = cl.user_session.get("api_key", "").strip()
 
-    setup_api_key(provider_id, api_key)
+    api_key = setup_api_key(provider_id, api_key)
 
     try:
-        manager = create_provider_manager(provider_id)
+        manager = create_provider_manager(provider_id, api_key=api_key or None)
         if provider_id != "ollama":
             manager.disable_fallback = True
     except Exception as e:
@@ -10475,8 +10731,8 @@ async def _execute_resume_pipeline(state_path: str, lang: str) -> None:
     api_key = cl.user_session.get("api_key", "").strip()
 
     try:
-        setup_api_key(provider_id, api_key)
-        manager = create_provider_manager(provider_id)
+        api_key = setup_api_key(provider_id, api_key)
+        manager = create_provider_manager(provider_id, api_key=api_key or None)
         if provider_id != "ollama":
             manager.disable_fallback = True
     except Exception as _setup_err:
@@ -10522,6 +10778,13 @@ async def on_message(message: cl.Message):
     """Handle all incoming messages"""
     profile = cl.user_session.get("chat_profile")
     text = message.content.strip() if message.content else ""
+
+    # Each handler runs in its own context: re-bind this session's API key so
+    # LLM code reached from here (and the threads/tasks it starts) uses it.
+    try:
+        _bind_session_api_key()
+    except Exception as _bind_err:
+        logger.debug("API key binding skipped: %s", _bind_err)
 
     # Handle pending daily feedback input
     if await _save_daily_feedback_if_pending(text):
@@ -10587,7 +10850,7 @@ async def on_message(message: cl.Message):
         cl.user_session.set("user_name", user_name)
 
         # Save current LLM settings + user name
-        save_user_settings(
+        _persist_user_settings(
             user_name=user_name,
             provider_id=cl.user_session.get("provider_id", ""),
             provider_name=cl.user_session.get("provider_name", ""),

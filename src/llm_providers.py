@@ -30,9 +30,12 @@ Updated: 2026-02-11
 Reference: OpenCode /connect providers (https://opencode.ai/docs/providers)
 """
 
+import contextvars
 import copy
+import functools
 import os
 import base64
+import re
 import threading
 import logging
 from typing import TypedDict, Optional, Any
@@ -90,6 +93,255 @@ try:
 except ImportError:
     LITELLM_AVAILABLE = False
     print("[WARN] litellm not installed. Run: pip install litellm")
+
+
+# ============================================================
+# LLM error protocol
+# ============================================================
+#
+# ``completion()`` reports a failed model call by RETURNING a normal-looking
+# response dict whose ``content`` starts with "[ERROR]" (plus ``all_failed``
+# when every provider failed) instead of raising.  A caller that forgets to
+# check parses that text as if the model had answered — the Phase 5 debate used
+# to run all three rounds on error strings and record an "agreement".  The
+# helpers below give every caller ONE shared way to detect a failed call, and
+# ``LLMCallError`` turns it into a real exception so the caller decides whether
+# to retry or abort.
+
+LLM_ERROR_PREFIX = "[ERROR]"
+_LLM_EMPTY_RESPONSE_MSG = "LLM returned an empty response"
+
+
+class LLMCallError(RuntimeError):
+    """An LLM call failed: provider error, every fallback failed, or empty reply.
+
+    ``response`` carries the raw response dict (when there is one) so callers
+    can still log usage / provider details.
+    """
+
+    def __init__(self, message: str, response: Optional[dict] = None):
+        super().__init__(message)
+        self.response = response if isinstance(response, dict) else None
+
+
+def is_llm_error_response(response: Any, *, treat_empty_as_error: bool = True) -> bool:
+    """Return True when ``response`` (a ``completion()`` result) is a failed call.
+
+    A response is a failure when it is ``None``, carries ``all_failed``, has
+    content starting with ``[ERROR]``, or — unless ``treat_empty_as_error`` is
+    False — has no usable text at all.  A plain string is accepted too, so the
+    same check works on an already-extracted ``content``.
+    """
+    if response is None:
+        return True
+    if isinstance(response, dict):
+        if response.get("all_failed"):
+            return True
+        content = response.get("content")
+    else:
+        content = response
+    if not isinstance(content, str):
+        # None / unexpected payload: there is no text to parse.
+        return bool(treat_empty_as_error)
+    stripped = content.strip()
+    if stripped.startswith(LLM_ERROR_PREFIX):
+        return True
+    return bool(treat_empty_as_error) and not stripped
+
+
+def llm_error_message(response: Any) -> str:
+    """Human-readable reason for a failed response (never empty)."""
+    content = response.get("content") if isinstance(response, dict) else response
+    if isinstance(content, str) and content.strip():
+        text = content.strip()
+        if text.startswith(LLM_ERROR_PREFIX):
+            text = text[len(LLM_ERROR_PREFIX):].strip()
+        return text or _LLM_EMPTY_RESPONSE_MSG
+    return _LLM_EMPTY_RESPONSE_MSG
+
+
+def raise_for_llm_error(
+    response: Any, context: str = "", *, treat_empty_as_error: bool = True
+) -> Any:
+    """Raise ``LLMCallError`` when ``response`` is a failed call; else return it.
+
+    Usage::
+
+        response = raise_for_llm_error(llm_completion_fn(messages=...), "Phase 5 analyzer")
+    """
+    if is_llm_error_response(response, treat_empty_as_error=treat_empty_as_error):
+        detail = llm_error_message(response)
+        message = f"{context}: {detail}" if context else detail
+        raise LLMCallError(message, response if isinstance(response, dict) else None)
+    return response
+
+
+# Provider error texts can echo the credential that was sent ("Incorrect API
+# key provided: …", a URL with "?key=…", an "Authorization: Bearer …" header).
+# Those texts are returned to callers as "[ERROR] …", written to the log and
+# the LLM call log, and shown to users — so the key is masked first.  (The
+# chat layer's redact_api_key cannot be imported here: dependency cycle.)
+_SECRET_MASK = "***"
+_SECRET_MIN_LEN = 8  # shorter values are placeholders, masking them only hurts diagnostics
+#
+# Ordinary error prose must stay readable ("Missing key: model_name",
+# "Bearer authentication failed"), so only credential-shaped values are masked:
+# explicit credential fields always; "Bearer <value>" for a value of >= 16
+# characters; the bare words key / token only for a value of >= 16 characters
+# containing a digit.  (The resolved key itself is replaced separately.)
+_SECRET_PATTERNS = (
+    re.compile(
+        r"""(?i)(\bauthorization["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"'&,;}]{4,}"""
+    ),
+    re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(
+        r"""(?i)(\b(?:x-)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)"""
+        r"""["']?\s*[:=]\s*["']?)[^\s"'&,;}]{4,}"""
+    ),
+    # The "contains a digit" test is done in _scrub_secrets (group 2 is the
+    # value) instead of a look-ahead: a look-ahead rescans the rest of the run
+    # for every "key:" occurrence (quadratic); this consumes the run once.
+    re.compile(
+        r"""(?i)(\b(?:token|key)["']?\s*[:=]\s*["']?)([^\s"'&,;}]{16,})"""
+    ),
+    re.compile(r"(?i)(\bapi\s+key\s+provided\s*:?\s*)[^\s\"',;]+"),
+    # Generic key shapes without a field name ("Invalid API key: <key>"):
+    # provider prefixes followed by a bounded run of key characters.
+    re.compile(
+        r"(?<![A-Za-z0-9_-])((?:sk|pk|rk)-|AIza|gsk_|xai-|hf_)[A-Za-z0-9_-]{16,200}"
+    ),
+)
+
+
+def _scrub_secrets(text: Any, *secrets: Optional[str]) -> str:
+    """Return ``text`` with every given secret and every key-looking value masked."""
+    text = "" if text is None else str(text)
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= _SECRET_MIN_LEN:
+            text = text.replace(secret, _SECRET_MASK)
+    def _mask(m: "re.Match") -> str:
+        # Patterns with a value group only mask a value that contains a digit.
+        if m.re.groups >= 2 and not any(ch.isdigit() for ch in m.group(2)):
+            return m.group(0)
+        return m.group(1) + _SECRET_MASK
+
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(_mask, text)
+    return text
+
+
+# ============================================================
+# Scoped API keys (per session / per request — never os.environ)
+# ============================================================
+#
+# User-entered API keys used to be written into ``os.environ``, which is
+# process-wide: with several people using the server, the last key entered
+# silently replaced everyone else's.  Keys are now bound to the *current
+# execution context* (one Chainlit handler invocation / one request) and to the
+# manager instances created inside it.
+#
+#   * ``asyncio.to_thread`` and ``asyncio.create_task`` copy the context, so the
+#     key follows the work automatically.
+#   * A raw ``threading.Thread`` starts with an empty context — wrap its target
+#     with ``bind_api_key_context()`` or (better) pass the manager created in
+#     the session, which carries its own key.
+
+_scoped_api_keys: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "qms_scoped_api_keys", default=None
+)
+
+
+def set_scoped_api_key(provider_id: str, api_key: Optional[str]) -> None:
+    """Bind ``api_key`` for ``provider_id`` to the current execution context.
+
+    Passing an empty key removes the binding.  Never touches ``os.environ``.
+    """
+    if not provider_id:
+        return
+    keys = dict(_scoped_api_keys.get() or {})
+    key = (api_key or "").strip()
+    if key:
+        keys[provider_id] = key
+    else:
+        keys.pop(provider_id, None)
+    _scoped_api_keys.set(keys)
+
+
+def get_scoped_api_key(provider_id: str) -> str:
+    """Return the key bound to ``provider_id`` in the current context ('' if none)."""
+    return (_scoped_api_keys.get() or {}).get(provider_id, "") or ""
+
+
+def clear_scoped_api_keys() -> None:
+    """Drop every key bound to the current execution context."""
+    _scoped_api_keys.set(None)
+
+
+def bind_api_key_context(func):
+    """Wrap ``func`` so it runs with the API keys scoped in the *calling* context.
+
+    For raw ``threading.Thread`` / executor targets, which do not inherit
+    context variables::
+
+        threading.Thread(target=bind_api_key_context(worker), daemon=True).start()
+    """
+    keys = dict(_scoped_api_keys.get() or {})
+
+    @functools.wraps(func)
+    def _wrapped(*args, **kwargs):
+        token = _scoped_api_keys.set(dict(keys))
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _scoped_api_keys.reset(token)
+
+    return _wrapped
+
+
+# Per-user key registry (in memory only).
+#
+# Some LLM calls are not made from a Chainlit handler: the report page's API
+# routes ("AI assist", re-run, daily audit …) run in a FastAPI request that has
+# no chat session.  They used to find the key in ``os.environ`` — i.e. the key
+# of whoever typed one last.  Instead, the chat session registers the user's
+# key here under the authenticated user id and those routes look it up for the
+# user who made the request.  Nothing is persisted and nothing is written to
+# the process environment; the registry dies with the process.
+_user_api_keys: dict[str, dict[str, str]] = {}
+_user_api_keys_lock = threading.Lock()
+
+
+def remember_user_api_key(user_id: str, provider_id: str, api_key: Optional[str]) -> None:
+    """Remember ``api_key`` for ``user_id`` + ``provider_id`` (memory only).
+
+    An empty key forgets the entry.
+    """
+    if not user_id or not provider_id:
+        return
+    key = (api_key or "").strip()
+    with _user_api_keys_lock:
+        if key:
+            _user_api_keys.setdefault(user_id, {})[provider_id] = key
+        else:
+            _user_api_keys.get(user_id, {}).pop(provider_id, None)
+            if not _user_api_keys.get(user_id):
+                _user_api_keys.pop(user_id, None)
+
+
+def get_user_api_key(user_id: str, provider_id: str) -> str:
+    """Return the key ``user_id`` registered for ``provider_id`` ('' if none)."""
+    if not user_id or not provider_id:
+        return ""
+    with _user_api_keys_lock:
+        return _user_api_keys.get(user_id, {}).get(provider_id, "") or ""
+
+
+def forget_user_api_keys(user_id: str) -> None:
+    """Drop every key remembered for ``user_id`` (e.g. on logout)."""
+    if not user_id:
+        return
+    with _user_api_keys_lock:
+        _user_api_keys.pop(user_id, None)
 
 
 # ============================================================
@@ -756,11 +1008,13 @@ class _LoggedStream:
     """Transparent proxy around a streaming response that records the full
     assembled text when the stream ends (or is closed early)."""
 
-    def __init__(self, inner, meta, messages, t0):
+    def __init__(self, inner, meta, messages, t0, secret: Optional[str] = None):
         self._inner = inner
         self._meta = meta
         self._messages = messages
         self._t0 = t0
+        # The key used for this call, kept only to mask it in a logged error.
+        self._secret = secret
         self._parts: list[str] = []
         self._done = False
 
@@ -774,7 +1028,7 @@ class _LoggedStream:
             self._finish()
             raise
         except Exception as exc:
-            self._finish(error=repr(exc))
+            self._finish(error=_scrub_secrets(repr(exc), self._secret))
             raise
         try:
             piece = chunk.choices[0].delta.content
@@ -809,8 +1063,14 @@ class _LoggedStream:
         return getattr(self._inner, name)
 
 
-def _llm_call_meta(mgr, model, temperature, max_tokens, stream, kwargs, frame) -> dict:
-    """Collect call context (never raises)."""
+def _llm_call_meta(
+    mgr, model, temperature, max_tokens, stream, kwargs, frame, provider_id=None
+) -> dict:
+    """Collect call context (never raises).
+
+    ``provider_id`` is the provider this call really uses (a fallback attempt
+    names its fallback provider); the manager's current provider otherwise.
+    """
     try:
         via_fallback = False
         f = frame
@@ -819,7 +1079,7 @@ def _llm_call_meta(mgr, model, temperature, max_tokens, stream, kwargs, frame) -
             f = f.f_back
         caller = f"{f.f_globals.get('__name__')}.{f.f_code.co_name}" if f is not None else "?"
         return {
-            "provider": getattr(mgr, "current_provider_id", None),
+            "provider": provider_id or getattr(mgr, "current_provider_id", None),
             "model_requested": model,
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -871,17 +1131,22 @@ class LLMProviderManager:
     Uses LiteLLM for unified API access across providers.
     """
 
-    def __init__(self, provider_id: str = "ollama"):
+    def __init__(self, provider_id: str = "ollama", api_key: Optional[str] = None):
         """
         Initialize the LLM Provider Manager.
 
         Args:
             provider_id: Initial provider to use (default: ollama for local)
+            api_key: Optional key for ``provider_id`` that belongs to THIS
+                manager only (e.g. the key a user typed into their session).
+                It is never written to ``os.environ``.
         """
         self.providers = copy.deepcopy(DEFAULT_PROVIDERS)
         self.current_provider_id = provider_id
         self.fallback_chain = FALLBACK_CHAIN.copy()
         self.disable_fallback = False  # Set True to skip fallback chain
+        # Per-instance keys: provider_id -> key.  Highest precedence.
+        self._instance_api_keys: dict[str, str] = {}
 
         # Validate provider exists
         if provider_id not in self.providers:
@@ -889,18 +1154,57 @@ class LLMProviderManager:
                 f"Unknown provider: {provider_id}. Available: {list(self.providers.keys())}"
             )
 
+        if api_key:
+            self.set_api_key(api_key)
+
         self._configure_litellm()
+
+    def set_api_key(self, api_key: Optional[str], provider_id: Optional[str] = None) -> None:
+        """Bind ``api_key`` to this manager instance (not to the process).
+
+        An empty key removes the binding.  Local providers need no key, so a
+        key passed for one is ignored.
+        """
+        pid = provider_id or self.current_provider_id
+        if self.providers.get(pid, {}).get("is_local"):
+            return
+        key = (api_key or "").strip()
+        if key:
+            self._instance_api_keys[pid] = key
+        else:
+            self._instance_api_keys.pop(pid, None)
+
+    def _resolve_api_key(self, provider: Optional[dict] = None) -> str:
+        """Resolve the key for ``provider`` (default: the current provider).
+
+        Order: key bound to this manager → key scoped to the current execution
+        context (session) → provider default captured at import → environment.
+        """
+        provider = provider or self.current_provider
+        pid = provider.get("provider_id") or self.current_provider_id
+        key = (
+            self._instance_api_keys.get(pid)
+            or get_scoped_api_key(pid)
+            or provider.get("api_key")
+        )
+        if key:
+            return key
+        # Environment fallback — cloud providers only.  For the local
+        # providers ``env_key_name`` names the BASE URL variable
+        # (OLLAMA_BASE_URL / LMSTUDIO_BASE_URL), not a key: reading it here
+        # would send the server address as the API key.
+        if provider.get("is_local"):
+            return ""
+        return os.getenv(provider.get("env_key_name") or "", "") or ""
 
     def _configure_litellm(self) -> None:
         """Configure LiteLLM settings"""
         if not LITELLM_AVAILABLE:
             return
 
-        # Set API keys from environment (use os.environ to avoid deprecated litellm.xxx_key attributes)
-        if os.getenv("OPENAI_API_KEY"):
-            os.environ.setdefault("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
-        if os.getenv("ANTHROPIC_API_KEY"):
-            os.environ.setdefault("ANTHROPIC_API_KEY", os.getenv("ANTHROPIC_API_KEY"))
+        # No API keys are configured here: every call passes its key explicitly
+        # (see _resolve_api_key).  The former os.environ.setdefault lines were
+        # no-ops (they re-set a variable to its own value).
 
         # Enable verbose logging in debug mode
         litellm.set_verbose = os.getenv("DEBUG", "false").lower() == "true"
@@ -978,17 +1282,22 @@ class LLMProviderManager:
             }
         return result
 
-    def _get_litellm_model_name(self, model: Optional[str] = None) -> str:
+    def _get_litellm_model_name(
+        self, model: Optional[str] = None, provider_id: Optional[str] = None
+    ) -> str:
         """
         Convert model name to LiteLLM format.
 
         Args:
             model: Model name (uses default if None)
+            provider_id: Provider the call uses (default: the current one).
+                A fallback attempt passes its own provider here instead of
+                switching the shared manager.
 
         Returns:
             LiteLLM-formatted model name
         """
-        provider = self.current_provider
+        provider = self.providers[provider_id] if provider_id else self.current_provider
         model_name = provider["default_model"] if (not model or model == "default") else model
 
         # LiteLLM model naming convention
@@ -1042,18 +1351,37 @@ class LLMProviderManager:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stream: bool = False,
+        raise_on_error: bool = False,
+        *,
+        _provider_id: Optional[str] = None,
+        _no_fallback: bool = False,
         **kwargs,
     ) -> Any:
         """Call the LLM and append the full request/response to the call log.
 
         Behaviour is identical to ``_completion_impl``; this wrapper only adds
         recording (success, error, streaming) and never changes the result.
+
+        Error protocol: by default a failed call is RETURNED as a dict whose
+        ``content`` starts with ``[ERROR]`` (check it with
+        ``is_llm_error_response``).  Pass ``raise_on_error=True`` to get an
+        ``LLMCallError`` instead (non-streaming calls only — a stream reports
+        its error inside the stream).
+
+        ``_provider_id`` / ``_no_fallback`` are internal (never sent to
+        LiteLLM): the provider is resolved ONCE per call and travels with the
+        call, so a fallback attempt never switches the manager that parallel
+        Phase 1/4/5 workers share.
         """
         import sys as _sys
         import time as _time
 
         t0 = _time.time()
-        meta = _llm_call_meta(self, model, temperature, max_tokens, stream, kwargs, _sys._getframe(1))
+        provider_id = _provider_id or self.current_provider_id
+        meta = _llm_call_meta(
+            self, model, temperature, max_tokens, stream, kwargs, _sys._getframe(1),
+            provider_id=provider_id,
+        )
         try:
             result = self._completion_impl(
                 messages,
@@ -1061,15 +1389,35 @@ class LLMProviderManager:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 stream=stream,
+                _provider_id=provider_id,
+                _no_fallback=_no_fallback,
                 **kwargs,
             )
         except Exception as exc:
-            _llm_call_record(meta, messages, None, t0, error=repr(exc))
+            _llm_call_record(
+                meta, messages, None, t0,
+                error=_scrub_secrets(repr(exc), self._key_for_scrub(provider_id)),
+            )
             raise
         if stream:
-            return _LoggedStream(result, meta, messages, t0)
+            return _LoggedStream(
+                result, meta, messages, t0, secret=self._key_for_scrub(provider_id)
+            )
         _llm_call_record(meta, messages, result, t0)
+        if raise_on_error:
+            raise_for_llm_error(
+                result,
+                f"LLM call failed ({provider_id})",
+                treat_empty_as_error=False,
+            )
         return result
+
+    def _key_for_scrub(self, provider_id: Optional[str]) -> str:
+        """The key a call to ``provider_id`` uses — only to mask it in error text."""
+        try:
+            return self._resolve_api_key(self.providers[provider_id or self.current_provider_id])
+        except Exception:
+            return ""
 
     def _completion_impl(
         self,
@@ -1078,6 +1426,9 @@ class LLMProviderManager:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stream: bool = False,
+        *,
+        _provider_id: Optional[str] = None,
+        _no_fallback: bool = False,
         **kwargs,
     ) -> Any:
         """
@@ -1089,6 +1440,10 @@ class LLMProviderManager:
             temperature: Temperature setting (uses provider default if None)
             max_tokens: Max tokens (uses provider default if None)
             stream: If True, returns streaming generator; if False, returns dict
+            _provider_id: Provider for THIS call (default: the current one).
+                Never read from / written to the shared manager mid-call.
+            _no_fallback: Do not try the fallback chain for this call (set on
+                fallback attempts; ``self.disable_fallback`` still applies).
             **kwargs: Additional parameters passed to LiteLLM
 
         Returns:
@@ -1106,10 +1461,16 @@ class LLMProviderManager:
                     }
 
                 return error_gen()
-            return {"content": "[ERROR] LiteLLM not installed", "usage": {}}
+            return {
+                "content": "[ERROR] LiteLLM not installed",
+                "usage": {},
+                "all_failed": True,
+            }
 
-        provider = self.current_provider
-        litellm_model = self._get_litellm_model_name(model)
+        provider_id = _provider_id or self.current_provider_id
+        provider = self.providers[provider_id]
+        litellm_model = self._get_litellm_model_name(model, provider_id=provider_id)
+        api_key = ""
 
         try:
             # Build API parameters
@@ -1125,10 +1486,9 @@ class LLMProviderManager:
             if provider["is_local"] or provider["category"] == "gateway":
                 api_params["api_base"] = provider["api_base_url"]
 
-            # Add API key - re-read from env if not cached at import time
-            api_key = provider["api_key"] or os.getenv(
-                provider.get("env_key_name", ""), ""
-            )
+            # Add API key: manager-bound key → session-scoped key → provider
+            # default → environment (see _resolve_api_key).
+            api_key = self._resolve_api_key(provider)
             if api_key:
                 api_params["api_key"] = api_key
 
@@ -1177,7 +1537,8 @@ class LLMProviderManager:
             }
 
         except Exception as e:
-            error_msg = str(e)
+            # Masked before it is logged, returned, streamed or recorded.
+            error_msg = _scrub_secrets(e, api_key)
             _logger.warning("[ERROR] LLM completion failed: %s", error_msg)
 
             # ── Auto-reconnect for local providers ──────────────────────────
@@ -1238,7 +1599,7 @@ class LLMProviderManager:
                             "reconnected": True,
                         }
                     except Exception as retry_e:
-                        error_msg = str(retry_e)
+                        error_msg = _scrub_secrets(retry_e, api_key)
                         if _r_idx < len(_reconnect_delays) - 1:
                             print(f"[WAIT] Reconnect retry {_r_idx + 1} failed: {error_msg[:120]}")
                         else:
@@ -1261,8 +1622,9 @@ class LLMProviderManager:
 
                 return error_stream()
 
-            # Skip fallback if explicitly disabled (user selected specific provider)
-            if self.disable_fallback:
+            # Skip fallback if explicitly disabled (user selected specific
+            # provider) or when this call already is a fallback attempt.
+            if self.disable_fallback or _no_fallback:
                 return {
                     "content": f"[ERROR] {error_msg}",
                     "usage": {},
@@ -1271,7 +1633,8 @@ class LLMProviderManager:
 
             # Try fallback if available (non-streaming only)
             return self._try_fallback(
-                messages, model, temperature, max_tokens, error_msg, **kwargs
+                messages, model, temperature, max_tokens, error_msg,
+                _origin_provider_id=provider_id, **kwargs
             )
 
     def _try_fallback(
@@ -1281,48 +1644,55 @@ class LLMProviderManager:
         temperature: Optional[float],
         max_tokens: Optional[int],
         original_error: str,
+        *,
+        _origin_provider_id: Optional[str] = None,
         **kwargs,
     ) -> dict:
-        """Try fallback providers when primary fails"""
+        """Try fallback providers when primary fails.
+
+        Each attempt names its provider explicitly (``_provider_id``) and is
+        marked ``_no_fallback``; the manager itself (``current_provider_id``,
+        ``disable_fallback``) is never changed, so calls running in parallel
+        threads on the same manager keep their own provider, model and key.
+        """
+        origin = _origin_provider_id or self.current_provider_id
         current_idx = (
-            self.fallback_chain.index(self.current_provider_id)
-            if self.current_provider_id in self.fallback_chain
+            self.fallback_chain.index(origin)
+            if origin in self.fallback_chain
             else len(self.fallback_chain)
         )
 
         for fallback_id in self.fallback_chain[current_idx + 1 :]:
-            if fallback_id == self.current_provider_id:
+            if fallback_id == origin or fallback_id not in self.providers:
                 continue
 
             print(f"[INFO] Trying fallback provider: {fallback_id}")
 
-            # Temporarily switch provider
-            original_provider = self.current_provider_id
-            self.current_provider_id = fallback_id
-
-            prev_disable_fallback = self.disable_fallback
-            self.disable_fallback = True
             try:
                 result = self.completion(
                     messages,
                     model=None,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    _provider_id=fallback_id,
+                    _no_fallback=True,
                     **kwargs,
                 )
-                if "ERROR" not in result.get("content", ""):
+                # Use the shared error check: the old substring test
+                # (``"ERROR" not in content``) rejected any genuine answer that
+                # merely mentioned the word and crashed on ``content=None``.
+                if not is_llm_error_response(result):
                     result["fallback_used"] = True
-                    result["original_provider"] = original_provider
+                    result["original_provider"] = origin
                     return result
             except Exception:
                 continue
-            finally:
-                self.disable_fallback = prev_disable_fallback
-                # Restore original provider
-                self.current_provider_id = original_provider
 
         return {
-            "content": f"[ERROR] All providers failed. Original error: {original_error}",
+            "content": (
+                "[ERROR] All providers failed. Original error: "
+                f"{_scrub_secrets(original_error, self._key_for_scrub(origin))}"
+            ),
             "usage": {},
             "fallback_used": True,
             "all_failed": True,
@@ -1351,9 +1721,12 @@ class LLMProviderManager:
         Returns:
             Response dict with 'content' key
         """
-        if not self.current_provider["supports_vision"]:
+        # Resolve the provider once: the capability check, the vision-model
+        # lookup and the call itself must all use the same provider.
+        provider_id = self.current_provider_id
+        if not self.providers[provider_id]["supports_vision"]:
             return {
-                "content": f"[ERROR] Provider {self.current_provider_id} does not support vision",
+                "content": f"[ERROR] Provider {provider_id} does not support vision",
                 "usage": {},
             }
 
@@ -1404,7 +1777,7 @@ class LLMProviderManager:
         # produces a confusing downstream "illegal base64 data" error rather
         # than a clear one. Resolve an actual vision-capable model instead.
         if not model:
-            model = self._get_vision_capable_model_name()
+            model = self._get_vision_capable_model_name(provider_id)
 
         # Build messages with image
         messages = [
@@ -1414,9 +1787,9 @@ class LLMProviderManager:
             }
         ]
 
-        return self.completion(messages, model=model, **kwargs)
+        return self.completion(messages, model=model, _provider_id=provider_id, **kwargs)
 
-    def _get_vision_capable_model_name(self) -> Optional[str]:
+    def _get_vision_capable_model_name(self, provider_id: Optional[str] = None) -> Optional[str]:
         """Best-effort: find a vision-capable model for the current provider.
 
         Only needed for local providers, where the configured default model
@@ -1425,8 +1798,9 @@ class LLMProviderManager:
         image requests to a vision-capable model via their default, so this
         only overrides the model for Ollama.
         """
-        provider = self.current_provider
-        if provider.get("is_local") and self.current_provider_id == "ollama":
+        provider_id = provider_id or self.current_provider_id
+        provider = self.providers[provider_id]
+        if provider.get("is_local") and provider_id == "ollama":
             try:
                 import requests as _requests
 
@@ -1462,7 +1836,8 @@ class LLMProviderManager:
             Response dict with 'content' key, or None if not supported
         """
         # Check if provider supports vision (PDF input requires vision capability)
-        if not self.current_provider["supports_vision"]:
+        provider_id = self.current_provider_id
+        if not self.providers[provider_id]["supports_vision"]:
             return None
 
         # Build messages with PDF content
@@ -1482,11 +1857,11 @@ class LLMProviderManager:
         ]
 
         try:
-            result = self.completion(messages, model=model, **kwargs)
+            result = self.completion(messages, model=model, _provider_id=provider_id, **kwargs)
             # Check if completion returned an error (e.g., all providers failed)
-            if result.get("all_failed") or "[ERROR]" in result.get("content", ""):
+            if is_llm_error_response(result):
                 print(
-                    f"[WARN] Native PDF OCR completion failed: {result.get('content', '')[:200]}"
+                    f"[WARN] Native PDF OCR completion failed: {llm_error_message(result)[:200]}"
                 )
                 return None
             return result
@@ -1507,10 +1882,16 @@ class LLMProviderManager:
                     "api key",
                 ]
             ):
-                print(f"[INFO] Native PDF OCR not available: {e}")
+                print(
+                    "[INFO] Native PDF OCR not available: "
+                    f"{_scrub_secrets(e, self._key_for_scrub(provider_id))}"
+                )
                 return None
             # For other errors (network, etc.), also return None to allow fallback to pdf2image
-            print(f"[WARN] Native PDF OCR error: {e}")
+            print(
+                "[WARN] Native PDF OCR error: "
+                f"{_scrub_secrets(e, self._key_for_scrub(provider_id))}"
+            )
             return None
 
     def test_connection(self, model: Optional[str] = None) -> dict:
@@ -1538,20 +1919,28 @@ class LLMProviderManager:
                 model=test_model,
                 max_tokens=10,
                 timeout=15,
+                _provider_id=provider["provider_id"],
             )
 
             latency = int((time.time() - start) * 1000)
 
-            success = "ERROR" not in response.get("content", "ERROR")
+            # An empty reply still proves the connection works (reasoning models
+            # can spend the whole 10-token budget before emitting text), so only
+            # an explicit error counts as a failed test.
+            success = not is_llm_error_response(response, treat_empty_as_error=False)
+            _reply = response.get("content") if isinstance(response, dict) else None
 
-            return {
+            result = {
                 "success": success,
                 "provider": provider["display_name"],
                 "provider_id": provider["provider_id"],
                 "model": test_model,
                 "latency_ms": latency,
-                "response": response.get("content", "")[:50],
+                "response": (_reply or "")[:50],
             }
+            if not success:
+                result["error"] = llm_error_message(response)
+            return result
 
         except Exception as e:
             return {
@@ -1559,7 +1948,7 @@ class LLMProviderManager:
                 "provider": provider["display_name"],
                 "provider_id": provider["provider_id"],
                 "model": test_model,
-                "error": str(e),
+                "error": _scrub_secrets(e, self._key_for_scrub(provider["provider_id"])),
             }
 
 
@@ -1576,17 +1965,24 @@ def get_default_provider() -> str:
     return "ollama"
 
 
-def create_provider_manager(provider_id: Optional[str] = None) -> LLMProviderManager:
+def create_provider_manager(
+    provider_id: Optional[str] = None, api_key: Optional[str] = None
+) -> LLMProviderManager:
     """
     Factory function to create a provider manager.
 
     Args:
         provider_id: Provider to use (uses environment default if None)
+        api_key: Key for that provider belonging to the caller's session.  When
+            omitted, the key scoped to the current execution context (see
+            ``set_scoped_api_key``) is captured, so the manager keeps working
+            after it is handed to another thread.
 
     Returns:
         Configured LLMProviderManager instance
     """
-    return LLMProviderManager(provider_id or get_default_provider())
+    pid = provider_id or get_default_provider()
+    return LLMProviderManager(pid, api_key=api_key or get_scoped_api_key(pid) or None)
 
 
 def get_provider_display_list() -> list[str]:
@@ -1736,8 +2132,12 @@ def _is_local_service_up(provider: dict) -> bool:
     try:
         if pid == "ollama" or "11434" in base_url:
             url = base_url.rstrip("/") or "http://localhost:11434"
-            # Ollama: root returns "Ollama is running" with 200
-            resp = requests.get(url.rstrip("/v1") or url, timeout=3)
+            # Ollama: root returns "Ollama is running" with 200.  Drop an
+            # OpenAI-style "/v1" SUFFIX only: str.rstrip("/v1") strips any
+            # trailing "/", "v" and "1" characters (":11431" became ":1143").
+            if url.endswith("/v1"):
+                url = url[: -len("/v1")]
+            resp = requests.get(url, timeout=3)
         else:
             # LM Studio and other OpenAI-compatible local servers
             url = base_url.rstrip("/") or "http://localhost:1234/v1"
@@ -1864,8 +2264,11 @@ def _fetch_models_google(api_key: str | None = None) -> list[str] | None:
     if not api_key:
         return None
     try:
+        # Key in a header, not in the URL: requests' exception text (logged
+        # below) contains the URL, which would leak a ``?key=`` parameter.
         resp = requests.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
             timeout=10,
         )
         if resp.status_code != 200:
@@ -2019,7 +2422,10 @@ _PROVIDER_FETCHERS = {
 }
 
 
-def auto_update_models(providers_to_update: list[str] | None = None) -> dict:
+def auto_update_models(
+    providers_to_update: list[str] | None = None,
+    api_keys: dict[str, str] | None = None,
+) -> dict:
     """
     Auto-update available_models for each provider by fetching live data from APIs.
 
@@ -2031,6 +2437,11 @@ def auto_update_models(providers_to_update: list[str] | None = None) -> dict:
 
     Args:
         providers_to_update: List of provider_ids to update. If None, updates all.
+        api_keys: Optional ``{provider_id: key}`` supplied by the caller (the
+            key a user entered in their session).  Key order per provider:
+            this mapping → key scoped to the current context
+            (``set_scoped_api_key``) → the server's own key in the environment.
+            A user's key is never read back from ``os.environ``.
 
     Returns:
         Dict with per-provider results: {provider_id: {added: [...], removed: [...], error: str|None}}
@@ -2053,12 +2464,20 @@ def auto_update_models(providers_to_update: list[str] | None = None) -> dict:
         elif pid == "lmstudio":
             arg = config.get("api_base_url")
         else:
-            arg = os.getenv(env_key, "") if env_key else None
+            arg = (
+                ((api_keys or {}).get(pid) or "").strip()
+                or get_scoped_api_key(pid)
+                or (os.getenv(env_key, "") if env_key else "")
+                or None
+            )
 
         try:
             live_models = fetch_fn(arg) if arg else fetch_fn()
         except Exception as e:
-            results[pid] = {"added": [], "removed": [], "error": str(e)}
+            _err = str(e)
+            if arg and not config.get("is_local") and arg in _err:
+                _err = _err.replace(arg, "••••••••")  # never surface the key
+            results[pid] = {"added": [], "removed": [], "error": _err}
             continue
 
         if live_models is None:

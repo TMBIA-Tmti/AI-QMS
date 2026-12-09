@@ -21,7 +21,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from typing import Optional
 
+from src.analysis.risk_matrix import EvidenceStatus
 from src.analysis.state import (
     Phase,
     PhaseStatus,
@@ -30,6 +32,7 @@ from src.analysis.state import (
     RowState,
     PipelineState,
 )
+from src.llm_providers import is_llm_error_response
 
 
 __all__ = [
@@ -263,6 +266,7 @@ _EVIDENCE_LABELS: dict[str, dict[str, str]] = {
         "reason": "原因",
         "no_reason": "未說明",
         "no_evidence": "（無證據項目）",
+        "not_analyzed": "未分析（模型未判定此項，不代表缺少證據）",
     },
     "en": {
         "evidence": "Evidence",
@@ -276,6 +280,7 @@ _EVIDENCE_LABELS: dict[str, dict[str, str]] = {
         "reason": "Reason",
         "no_reason": "Not stated",
         "no_evidence": "(No evidence items)",
+        "not_analyzed": "Not analysed (never judged by the model — this does not mean the evidence is missing)",
     },
     "ja": {
         "evidence": "証拠",
@@ -289,6 +294,7 @@ _EVIDENCE_LABELS: dict[str, dict[str, str]] = {
         "reason": "理由",
         "no_reason": "未記載",
         "no_evidence": "（証拠項目なし）",
+        "not_analyzed": "未分析（モデルが判定していない項目であり、証拠の欠如を意味しません）",
     },
 }
 
@@ -309,6 +315,13 @@ def _build_evidence_section(
                 f"- **{L['quote']}**: {item.source_quote or L['no_quote']}\n"
                 f"- **{L['phase1_score']}**: {item.relevance_score or 'N/A'}"
             )
+        elif item.analysis_status in EvidenceStatus.UNASSESSED:
+            # Filler item: the gap scan never judged it, so it must not be
+            # presented to the verifier as "not found".
+            parts.append(
+                f"### {L['evidence']} {i}: {item.evidence_name}\n"
+                f"- **{L['status']}**: {L['not_analyzed']}"
+            )
         else:
             parts.append(
                 f"### {L['evidence']} {i}: {item.evidence_name}\n"
@@ -318,10 +331,28 @@ def _build_evidence_section(
     return "\n\n".join(parts) if parts else L["no_evidence"]
 
 
+def _lookup_clause_id(row) -> str:
+    """Clause id for regulation-text LOOKUPS (same rule as verifier._lookup_clause_id).
+
+    A row of a run made before the 2026-12 renumbering (``checklist_numbering``
+    None) carries a legacy id — its "4.2.3" is document control, today's
+    4.2.4 — so the id is mapped before searching the standard's text.  The
+    stored id is still what the prompt displays.
+    """
+    from src.analysis.clause_numbering import checklist_key_for
+
+    return checklist_key_for(row.clause_id, getattr(row, "checklist_numbering", None))
+
+
 def _get_regulation_text(clause_id: str, standard: str) -> str:
     from src.analysis import get_regulation_text
 
     return get_regulation_text(clause_id, standard, context_chars=500)
+
+
+def _verification_items(value) -> list[dict]:
+    """The usable entries of a ``verification_results`` value (dicts only)."""
+    return [r for r in value if isinstance(r, dict)] if isinstance(value, list) else []
 
 
 # Localized error / status strings
@@ -345,6 +376,32 @@ _ERR_MSGS: dict[str, dict[str, str]] = {
         "no_evidence_phase1": "第1段階で証拠項目が生成されませんでした",
     },
 }
+
+
+def _apply_l2_adequacy(item: EvidenceItem, l2_match: dict) -> None:
+    """Merge one L2 (semantic) verification result into an evidence item.
+
+    Contract with ``risk_matrix.evaluate_evidence`` (the verdict algorithm):
+      * "partial"    → ``is_inadequate=True`` while ``found`` STAYS True: a vague
+                       element still counts as found and can only lower the
+                       row to partial compliance once every element is found.
+      * "irrelevant" → wrong citation: ``found=False`` and a stale
+                       ``is_inadequate`` flag is cleared (it described a quote
+                       that no longer counts as evidence).
+      * "full"       → only the score is updated.
+      * anything else ("not_found", unknown) → item left unchanged.
+    """
+    adequacy = l2_match.get("adequacy", "")
+    if adequacy == "irrelevant":
+        item.found = False
+        item.is_inadequate = False
+        item.llm_reasoning = l2_match.get("explanation", "")
+    elif adequacy == "partial":
+        item.is_inadequate = True
+        item.relevance_score = l2_match.get("semantic_score", 0.5)
+        item.llm_reasoning = l2_match.get("explanation", "")
+    elif adequacy == "full":
+        item.relevance_score = l2_match.get("semantic_score", 1.0)
 
 
 def run_checklist_verify_row(
@@ -397,7 +454,7 @@ def run_checklist_verify_row(
 
         # L2: Semantic verification (LLM)
         evidence_section = _build_evidence_section(evidence_items, lang=lang)
-        regulation_text = _get_regulation_text(row_state.clause_id, row_state.standard)
+        regulation_text = _get_regulation_text(_lookup_clause_id(row_state), row_state.standard)
 
         user_prompt = _USER_PROMPT_TEMPLATES[lk].format(
             clause_id=row_state.clause_id,
@@ -429,24 +486,19 @@ def run_checklist_verify_row(
             stream=False,
         )
 
-        response_text = response.get("content", "")
-        usage = response.get("usage", {})
+        response_text = (response or {}).get("content", "") or ""
+        usage = (response or {}).get("usage", {}) or {}
 
-        # LLM error detection
-        if (
-            not response_text
-            or response_text.startswith("[ERROR]")
-            or response.get("all_failed")
-        ):
+        # LLM error detection (shared helper: None / all_failed / "[ERROR]…" / empty)
+        if is_llm_error_response(response):
             error_detail = response_text[:200] if response_text else E["empty_response"]
             phase_result.status = PhaseStatus.FAILED.value
             phase_result.error = f"{E['call_failed']}: {error_detail}"
             phase_result.completed_at = time.time()
             return phase_result
 
-        # Track budget
-        budget.record_usage(usage)
-        state.update_budget(budget)
+        # Track budget (atomic: documents run in parallel threads)
+        state.record_llm_usage(usage)
 
         # Parse L2 results
         l2_results = _parse_verification_response(response_text)
@@ -459,16 +511,7 @@ def run_checklist_verify_row(
                 None,
             )
             if l2_match:
-                adequacy = l2_match.get("adequacy", "")
-                if adequacy == "irrelevant":
-                    item.found = False
-                    item.llm_reasoning = l2_match.get("explanation", "")
-                elif adequacy == "partial":
-                    item.is_inadequate = True
-                    item.relevance_score = l2_match.get("semantic_score", 0.5)
-                    item.llm_reasoning = l2_match.get("explanation", "")
-                elif adequacy == "full":
-                    item.relevance_score = l2_match.get("semantic_score", 1.0)
+                _apply_l2_adequacy(item, l2_match)
 
         # Update row evidence items
         row_state.evidence_items = [item.to_dict() for item in evidence_items]
@@ -510,9 +553,13 @@ def _parse_verification_response(response_text: str) -> list[dict]:
 
     try:
         data = json.loads(json_str)
-        return data.get("verification_results", [])
     except (json.JSONDecodeError, KeyError):
         return []
+    # A reply of the wrong type (e.g. a bare JSON list) is a parse failure for
+    # this row, not an AttributeError that fails the phase.
+    if not isinstance(data, dict):
+        return []
+    return _verification_items(data.get("verification_results"))
 
 
 # ============================================================
@@ -574,7 +621,7 @@ _DOC_VERIFY_USER_TEMPLATES: dict[str, str] = {
 
 ## 回答格式
 
-請以 JSON 格式回答，按**條款的原始編號**（如 "4.1"、"7.1.2"）分組，key 必須與上方「條款 X.X」完全一致：
+請以 JSON 格式回答，按**條款的原始編號**（如 "4.1"、"7.5.1"）分組，key 必須與上方「條款 X.X」完全一致：
 
 ```json
 {{
@@ -602,7 +649,7 @@ Verify whether the evidence already found for the following {clause_count} regul
 
 ## Response Format
 
-Respond in JSON, grouped by the **original clause ID** (e.g. "4.1", "7.1.2"); the key must match the "Clause X.X" labels above exactly:
+Respond in JSON, grouped by the **original clause ID** (e.g. "4.1", "7.5.1"); the key must match the "Clause X.X" labels above exactly:
 
 ```json
 {{
@@ -630,7 +677,7 @@ Respond in JSON, grouped by the **original clause ID** (e.g. "4.1", "7.1.2"); th
 
 ## 回答形式
 
-JSON 形式で、**元の条項 ID**（例："4.1"、"7.1.2"）ごとにグループ化して回答してください。キーは上記「条項 X.X」の表記と完全に一致する必要があります：
+JSON 形式で、**元の条項 ID**（例："4.1"、"7.5.1"）ごとにグループ化して回答してください。キーは上記「条項 X.X」の表記と完全に一致する必要があります：
 
 ```json
 {{
@@ -678,11 +725,43 @@ _DOC_HEADER_LABELS: dict[str, dict[str, str]] = {
 }
 
 
-def _normalize_clause_id(clause_id: str) -> str:
-    """Normalize a clause ID for fuzzy matching (strip spaces, dashes, titles)."""
-    # Take only the first token that looks like a clause number (digits and dots)
-    m = re.match(r"[\d]+(?:\.[\d]+)*", clause_id.strip())
-    return m.group(0) if m else clause_id.strip().lower()
+_CLAUSE_NUMBER_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _normalize_clause_id(clause_id) -> str:
+    """Normalize a clause ID for fuzzy matching.
+
+    Models answer "7.3.4", "7.3.4 — Design inputs", "Clause 7.3.4",
+    "條款 7.3.4" or "ISO 13485:2016 7.3.4".  The key is the first DOTTED
+    number (a standard's number or a year is not a clause); without one, the
+    first number; without any number, the lower-cased text.  (Only a key that
+    STARTS with the number used to match.)
+    """
+    text = str(clause_id or "").strip()
+    numbers = _CLAUSE_NUMBER_RE.findall(text)
+    for number in numbers:
+        if "." in number:
+            return number
+    return numbers[0] if numbers else text.lower()
+
+
+def _clause_key_map(rows: list) -> dict[str, str]:
+    """normalized key → row.clause_id, leaving out keys two rows share."""
+    seen: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for row in rows:
+        norm = _normalize_clause_id(row.clause_id)
+        if norm in seen and seen[norm] != row.clause_id:
+            ambiguous.add(norm)
+        seen[norm] = row.clause_id
+    return {k: v for k, v in seen.items() if k not in ambiguous}
+
+
+def _match_clause_key(llm_key, row_clause_ids: set, key_map: dict[str, str]) -> Optional[str]:
+    """The row clause id a reply key stands for (exact first, then fuzzy)."""
+    if llm_key in row_clause_ids:
+        return llm_key
+    return key_map.get(_normalize_clause_id(llm_key))
 
 
 def _parse_doc_verify_response(
@@ -714,33 +793,42 @@ def _parse_doc_verify_response(
         json_str = json_str[start:end].strip()
 
     # Build normalized lookup: norm_key -> row.clause_id
-    row_norm_map: dict[str, str] = {
-        _normalize_clause_id(row.clause_id): row.clause_id for row in rows
-    }
+    row_norm_map = _clause_key_map(rows)
+    row_clause_ids = {row.clause_id for row in rows}
 
     result: dict[str, list[dict]] = {}
+    exact: set[str] = set()
 
     try:
         data = json.loads(json_str)
-        clause_results = data.get("clause_results", {})
-
+    except (json.JSONDecodeError, KeyError, TypeError):
+        data = None
+    # Wrong-typed parts of the reply (a bare list, a clause entry that is not
+    # an object) are a parse failure for the rows concerned only — they get
+    # an empty list below — instead of an AttributeError failing the document.
+    clause_results = data.get("clause_results") if isinstance(data, dict) else None
+    if isinstance(clause_results, dict):
         for llm_key, clause_data in clause_results.items():
-            verification_results = clause_data.get("verification_results", [])
+            if isinstance(clause_data, dict):
+                verification_results = _verification_items(
+                    clause_data.get("verification_results")
+                )
+            else:
+                # Tolerate the results list given directly under the clause.
+                verification_results = _verification_items(clause_data)
 
             # Try exact match first, then normalized fuzzy match
-            if llm_key in row_norm_map.values():
+            canonical = _match_clause_key(llm_key, row_clause_ids, row_norm_map)
+            if canonical is None:
+                # Keep as-is (may be matched later or discarded)
                 result[llm_key] = verification_results
-            else:
-                norm_key = _normalize_clause_id(llm_key)
-                canonical = row_norm_map.get(norm_key)
-                if canonical:
-                    result[canonical] = verification_results
-                else:
-                    # Keep as-is (may be matched later or discarded)
-                    result[llm_key] = verification_results
-
-    except (json.JSONDecodeError, KeyError, TypeError):
-        pass
+            elif canonical == llm_key:
+                result[canonical] = verification_results
+                exact.add(canonical)
+            elif canonical not in exact and not result.get(canonical):
+                # An exact key wins over a fuzzy one; among fuzzy keys the
+                # first non-empty entry is kept.
+                result[canonical] = verification_results
 
     # Ensure all row clause_ids have entries (empty list if LLM missed them)
     for row in rows:
@@ -812,7 +900,7 @@ def run_checklist_verify_document(
             run_keyword_crossmatch(found_items, row.audit_question)
 
             evidence_section = _build_evidence_section(found_items, lang=lang)
-            regulation_text = _get_regulation_text(row.clause_id, row.standard)
+            regulation_text = _get_regulation_text(_lookup_clause_id(row), row.standard)
 
             clauses_parts.append(
                 f"### {i}. {H['clause']} {row.clause_id} — {row.clause_title}\n"
@@ -884,26 +972,17 @@ def run_checklist_verify_document(
                 max_tokens=dynamic_max_tokens,
                 stream=False,
             )
-            response_text_attempt = response.get("content", "")
-            if (
-                response_text_attempt
-                and not response_text_attempt.startswith("[ERROR]")
-                and not response.get("all_failed")
-            ):
+            response_text_attempt = (response or {}).get("content", "") or ""
+            if not is_llm_error_response(response):
                 break
             last_error = response_text_attempt[:200] if response_text_attempt else E["empty_response"]
-            import time as _time
-            _time.sleep(2 * (_attempt + 1))  # back-off: 2s, 4s
+            time.sleep(2 * (_attempt + 1))  # back-off: 2s, 4s, 6s
 
-        response_text = response.get("content", "") if response else ""
-        usage = response.get("usage", {}) if response else {}
+        response_text = (response or {}).get("content", "") or ""
+        usage = (response or {}).get("usage", {}) or {}
 
         # LLM error detection (all retries failed)
-        if (
-            not response_text
-            or response_text.startswith("[ERROR]")
-            or (response and response.get("all_failed"))
-        ):
+        if is_llm_error_response(response):
             error_detail = last_error or (response_text[:200] if response_text else E["empty_response"])
             # Localized "after 3 retries" suffix
             _retry_suffix = {
@@ -925,9 +1004,8 @@ def run_checklist_verify_document(
             )
             return phase_result
 
-        # Track budget
-        budget.record_usage(usage)
-        state.update_budget(budget)
+        # Track budget (atomic: documents run in parallel threads)
+        state.record_llm_usage(usage)
 
         # Parse per-clause verification results
         clause_verify = _parse_doc_verify_response(response_text, rows)
@@ -947,16 +1025,7 @@ def run_checklist_verify_document(
                     None,
                 )
                 if l2_match:
-                    adequacy = l2_match.get("adequacy", "")
-                    if adequacy == "irrelevant":
-                        item.found = False
-                        item.llm_reasoning = l2_match.get("explanation", "")
-                    elif adequacy == "partial":
-                        item.is_inadequate = True
-                        item.relevance_score = l2_match.get("semantic_score", 0.5)
-                        item.llm_reasoning = l2_match.get("explanation", "")
-                    elif adequacy == "full":
-                        item.relevance_score = l2_match.get("semantic_score", 1.0)
+                    _apply_l2_adequacy(item, l2_match)
 
             row.evidence_items = [item.to_dict() for item in evidence_items]
 
@@ -1013,7 +1082,7 @@ def run_checklist_verify_document(
                         "clause_id": row.clause_id,
                         "evidence_name": vr.get("evidence_name", ""),
                         "adequacy": vr.get("adequacy", ""),
-                        "explanation": vr.get("explanation", "")[:200],
+                        "explanation": str(vr.get("explanation") or "")[:200],
                     }
                 )
         _full_count = sum(1 for d in _v_details if d["adequacy"] == "full")

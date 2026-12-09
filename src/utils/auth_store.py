@@ -81,6 +81,10 @@ _DUMMY_HASH = (
 )
 
 
+class AuthStoreCorruptError(RuntimeError):
+    """The accounts file exists but is unreadable / not a valid account list."""
+
+
 def store_path() -> Path:
     """Resolve the credential store path (``QMS_AUTH_STORE`` override)."""
     env_path = os.environ.get("QMS_AUTH_STORE", "").strip()
@@ -119,6 +123,14 @@ def ensure_jwt_secret() -> str:
             os.chmod(path, 0o600)
         except OSError:
             pass  # Best effort — Windows ACLs are not POSIX modes.
+        # chmod does nothing useful on Windows: whoever can read this file can
+        # forge an admin session, so restrict the ACL like the audit key file.
+        try:
+            from src.database.audit_log import _restrict_key_file_permissions
+
+            _restrict_key_file_permissions(path)
+        except Exception as acl_err:  # never block startup on a hardening step
+            logger.warning("Could not restrict permissions of %s: %s", path.name, acl_err)
         logger.warning(
             "CHAINLIT_AUTH_SECRET was not set; generated one and stored it at %s. "
             "Set the environment variable explicitly for multi-host deployments.",
@@ -183,12 +195,20 @@ def load_users() -> dict:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
         users = data.get("users", {})
-        return users if isinstance(users, dict) else {}
-    except (json.JSONDecodeError, OSError) as e:
-        # Fail closed: an unreadable store must not silently allow logins.
-        logger.error("Unable to read credential store %s: %s", path, e)
-        return {}
+        if not isinstance(users, dict):
+            raise ValueError("'users' is not a JSON object")
+        return users
+    except (ValueError, OSError) as e:  # JSONDecodeError / UnicodeDecodeError are ValueErrors
+        # Fail closed: a present-but-unusable store is NOT the same as "no
+        # accounts" (which leaves login off), so tell the callers apart.
+        # Only the exception type is logged, never file content.
+        logger.error(
+            "Credential store %s exists but cannot be read (%s)", path, type(e).__name__
+        )
+        raise AuthStoreCorruptError(f"Credential store unreadable: {path}") from e
 
 
 def save_users(users: dict) -> None:
@@ -250,7 +270,12 @@ def authenticate(username: str, password: str) -> Optional[dict]:
     Returns ``{"username": ..., "role": ...}`` on success, ``None`` otherwise.
     """
     uname = normalize_username(username)
-    users = _apply_seed()
+    try:
+        users = _apply_seed()
+    except AuthStoreCorruptError:
+        # load_users() already logged the ERROR naming the file; reject all logins.
+        verify_password(password, _DUMMY_HASH)
+        return None
 
     if not users:
         logger.error(
@@ -269,4 +294,31 @@ def authenticate(username: str, password: str) -> Optional[dict]:
         return None
 
     role = record.get("role", DEFAULT_ROLE)
-    return {"username": uname, "role": role if role in VALID_ROLES else DEFAULT_ROLE}
+    if role not in VALID_ROLES:
+        # A misspelt / unknown role must not silently become a role that may
+        # write: fall back to the least-privileged role, or refuse the login.
+        fallback = _least_privileged_role()
+        logger.error(
+            "Account '%s' has an unknown role %r; %s",
+            uname,
+            role if isinstance(role, str) else type(role).__name__,
+            f"using the read-only role '{fallback}'" if fallback else "login refused",
+        )
+        if fallback is None:
+            return None
+        role = fallback
+    return {"username": uname, "role": role}
+
+
+def _least_privileged_role() -> Optional[str]:
+    """A valid role without any permission (read-only), or None when none exists."""
+    try:
+        from src import config as _cfg
+
+        perms = _cfg.PERMISSIONS
+    except Exception:
+        perms = {}
+    for name in VALID_ROLES:
+        if name in perms and not perms[name]:
+            return name
+    return None

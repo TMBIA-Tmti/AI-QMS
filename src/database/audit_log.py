@@ -13,6 +13,7 @@ AI-QMS Phase 1 - 防竄改稽核紀錄模組
    遷移錨點紀錄，將舊資料的雜湊與筆數釘在受保護的鏈上。
 """
 
+import csv
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 from datetime import datetime, timezone
@@ -51,6 +53,34 @@ MIGRATION_ACTION = "AUDIT_CHAIN_HMAC_MIGRATION"
 # 以金鑰檔路徑為鍵的快取（ImmutableAuditLog 會被大量重複建立）
 _KEY_CACHE: dict[str, bytes] = {}
 _KEY_CACHE_LOCK = threading.Lock()
+_KEY_READ_RETRIES = 4
+_KEY_READ_RETRY_DELAY = 0.15
+
+
+class AuditKeyUnavailableError(RuntimeError):
+    """The audit HMAC key file exists but cannot be used; never replaced."""
+
+
+def _current_user_sid() -> Optional[str]:
+    """SID (``S-1-...``) of the current Windows user, or None when unavailable."""
+    try:
+        out = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        try:
+            row = next(csv.reader([line.strip()]))
+        except (csv.Error, StopIteration):
+            continue
+        if len(row) >= 2 and row[1].startswith("S-1-"):
+            return row[1]
+    return None
 
 
 def _restrict_key_file_permissions(path: Path) -> None:
@@ -63,19 +93,110 @@ def _restrict_key_file_permissions(path: Path) -> None:
     if sys.platform != "win32":
         return
 
-    # Windows 的 chmod 只切換唯讀旗標，需以 icacls 移除繼承並限縮 ACL
-    user = os.environ.get("USERNAME")
-    if not user:
-        return
+    # Windows 的 chmod 只切換唯讀旗標，需以 icacls 移除繼承並限縮 ACL.
+    # Grant to the SID: a user NAME can resolve to a wrong account (seen:
+    # "GENE\" with an empty name) and lock the owner out of its own key file.
+    sid = _current_user_sid()
+    if sid:
+        principal = f"*{sid}"
+    else:
+        user = os.environ.get("USERNAME")
+        if not user:
+            return
+        domain = os.environ.get("USERDOMAIN")
+        principal = f"{domain}\{user}" if domain else user
     try:
         subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
             capture_output=True,
             timeout=10,
             check=False,
         )
+        # Never leave the key unreadable for ourselves: undo the restriction.
+        try:
+            with open(path, "rb"):
+                pass
+        except OSError:
+            subprocess.run(
+                ["icacls", str(path), "/reset"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            logger.warning(
+                "稽核金鑰檔 %s 無法限縮權限，目前僅繼承資料夾的存取權限，資料夾允許的使用者都可能讀取。"
+                " The audit key file %s could not be restricted to the current user; "
+                "it is readable by whoever the folder allows.",
+                path.name,
+                path.name,
+            )
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _repair_locked_key_file(path: Path) -> Optional[str]:
+    """Windows only: undo the owner lock-out an earlier version caused.
+
+    Returns the key text when ``icacls /reset`` made the file readable, else
+    None.  Never writes to or replaces the file, never raises, never logs the key.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        subprocess.run(
+            ["icacls", str(path), "/reset"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        key = path.read_text(encoding="utf-8").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not key:
+        return None
+    _restrict_key_file_permissions(path)
+    logger.warning(
+        "稽核金鑰檔 %s 的權限已修復：舊版曾在使用者名稱等於電腦名稱的機器上把擁有者鎖在檔外，"
+        "導致每次啟動都產生新金鑰，先前簽章的紀錄可能無法以目前金鑰驗證。"
+        " The key file's permissions were repaired; an earlier version had locked "
+        "the owner out of the file on machines whose user name equals the computer "
+        "name, so a new key was generated at every start and records signed before "
+        "now may not verify with the current key.",
+        path,
+    )
+    return key
+
+
+def _read_key_text(path: Path) -> tuple[Optional[str], Optional[OSError]]:
+    """Read the key file with retries (antivirus / indexer / icacls locks).
+
+    Returns ``(raw, last_error)``; ``last_error`` is None when a read succeeded.
+    """
+    last_err: Optional[OSError] = None
+    raw = None
+    for attempt in range(_KEY_READ_RETRIES):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            last_err = None
+            if raw.strip():
+                break
+        except OSError as e:
+            last_err = e
+        if attempt < _KEY_READ_RETRIES - 1:
+            time.sleep(_KEY_READ_RETRY_DELAY)
+    return raw, last_err
+
+
+def _read_stored_key(path: Path) -> str:
+    """The key another process (or an os.replace) stored; never an invented one."""
+    raw, err = _read_key_text(path)
+    key = (raw or "").strip()
+    if err is not None or not key:
+        logger.error("無法讀取稽核金鑰檔 %s：%s", path, err or "empty")
+        raise AuditKeyUnavailableError(
+            f"Audit HMAC key file exists but cannot be read: {path}"
+        ) from err
+    return key
 
 
 def _load_or_create_hmac_key(key_file: str) -> bytes:
@@ -94,16 +215,73 @@ def _load_or_create_hmac_key(key_file: str) -> bytes:
 
         path = Path(key_file)
         key_str = ""
+        replace_empty = False
         if path.exists():
-            try:
-                key_str = path.read_text(encoding="utf-8").strip()
-            except OSError as e:
-                logger.error("無法讀取稽核金鑰檔 %s：%s", path, e)
+            # An existing key file is NEVER overwritten: a transient read error
+            # (antivirus / indexer lock) must not fork the key and orphan every
+            # signature already written with it.
+            raw, last_err = _read_key_text(path)
+            if isinstance(last_err, PermissionError):
+                repaired = _repair_locked_key_file(path)
+                if repaired:
+                    raw, last_err = repaired, None
+            if last_err is not None:
+                logger.error("無法讀取稽核金鑰檔 %s：%s", path, last_err)
+                raise AuditKeyUnavailableError(
+                    f"Audit HMAC key file exists but cannot be read: {path}"
+                ) from last_err
+            key_str = (raw or "").strip()
+            if not key_str:
+                try:
+                    zero_length = path.stat().st_size == 0
+                except OSError as e:
+                    raise AuditKeyUnavailableError(
+                        f"Audit HMAC key file cannot be inspected: {path}"
+                    ) from e
+                if not zero_length:
+                    raise AuditKeyUnavailableError(
+                        f"Audit HMAC key file holds only whitespace: {path}"
+                    )
+                replace_empty = True  # torn first write: no key was ever stored
 
         if not key_str:
             key_str = secrets.token_hex(32)
             try:
-                atomic_write_text(path, key_str)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+                published = True
+                try:
+                    with open(tmp, "x", encoding="utf-8") as f:
+                        f.write(key_str)
+                    if replace_empty:
+                        os.replace(tmp, path)
+                    else:
+                        # os.link fails if the target exists, so of two
+                        # processes starting together only one publishes a key.
+                        try:
+                            os.link(tmp, path)
+                        except FileExistsError:
+                            # The winner may still be restricting the ACL: read
+                            # with the normal retries; the stored key always wins.
+                            key_str = _read_stored_key(path)
+                            published = False
+                        except OSError:
+                            # Hard links unsupported (exFAT, some shares).
+                            if path.exists():
+                                key_str = _read_stored_key(path)
+                                published = False
+                            else:
+                                os.replace(tmp, path)
+                                key_str = _read_stored_key(path)
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                if not published:
+                    # Another process created the key and restricts it itself.
+                    _KEY_CACHE[key_file] = key_str.encode("utf-8")
+                    return _KEY_CACHE[key_file]
                 _restrict_key_file_permissions(path)
                 logger.warning(
                     "已自動產生稽核紀錄鏈 HMAC 金鑰並存於 %s。"

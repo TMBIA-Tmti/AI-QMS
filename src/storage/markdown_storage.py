@@ -7,20 +7,188 @@ v2.4.8 Updates:
 - Added compute_sha256(file_path) for file hash calculation
 - Added save_ocr_document() for auto-save after OCR
 - Added search_documents() for full-text search across documents
+
+2026-12 (feedback 1207, bug 9) — superseded / obsolete files are ARCHIVED, never
+deleted (ISO 13485:2016 4.2.4 g / 4.2.5: obsolete documents and records must be
+retained and retrievable).  Layout inside the storage root::
+
+    <base_path>/_archive/<doc_id>/v<version>/<YYYYMMDD-HHMMSS-ffffff[-n]>/
+        <doc_id>_v<version>.md        (markdown, file name preserved)
+        original/<upload file name>   (original upload)
+        uploads/<upload file name>    (obsolete only: separate uploads/ copy)
+
+One fresh timestamp directory per archive operation, so archiving the same
+version twice or two documents sharing a file name can never collide.  The
+archive lives outside ``documents/`` so the directory scanners (RAG ingestion,
+LightRAG, rebuild_registry) never treat it as active content.
+
+Version-entry fields written when a version is archived:
+    archived=True, archived_at, archive_markdown_path, archived_from_markdown_path,
+    markdown_path (re-pointed to the archive copy, so get_document() still reads
+    it), archive_original_path / archive_uploads_path (when moved),
+    archive_errors (only when a move failed — the file then stays where it was),
+    files_removed=True / files_removed_at (legacy key, meaning "no longer in the
+    active area"; readers use it only as a "superseded" marker).
+An entry with files_removed=True but no ``archived`` flag was written by the
+pre-2026-12 code that physically deleted the file: reported as unavailable.
 """
 
 import os
+import copy
+import errno
 import json
 import hashlib
+import shutil
+import stat
+import time
+import uuid
 
 import re
 import logging
 from pathlib import Path
-from typing import TypedDict, Optional, Literal, List
+from typing import TypedDict, Optional, Literal, List, Callable, Iterable
 from datetime import datetime
 from src.utils.safe_io import atomic_write_json, atomic_write_text
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# Archive / file-name helpers (feedback 1207, bug 9)
+# ============================================================
+
+ARCHIVE_DIRNAME = "_archive"
+
+# Version tokens the storage layer produces in "<doc_id>_v<version>.md":
+# "1.0", "2.1.3", "01", "1_0", "1a", "A", "B2", "A.1".  Deliberately strict so
+# that a doc_id that merely contains "_v" (e.g. "WI_valve") is not split.
+_VERSION_TOKEN_RE = re.compile(
+    r"^(?:\d+(?:[._]\d+)*[A-Za-z]?|[A-Za-z]{1,2}\d*(?:[._]\d+)*)$"
+)
+_UNSAFE_PATH_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+_MOVE_RETRIES = 3
+_MOVE_BASE_DELAY = 0.3  # seconds, multiplied by attempt number (as safe_io)
+_WIN_ERROR_NOT_SAME_DEVICE = 17
+
+
+def parse_markdown_filename(name: str) -> tuple:
+    """Split a storage file name ``<doc_id>_v<version>.md`` into its parts.
+
+    Returns ``(doc_id, version)``; ``version`` is None when the name carries no
+    recognisable version suffix (the whole stem is then the doc_id).  The LAST
+    ``_v`` wins so doc_ids containing ``_v`` survive (``WI_v2_v1.0`` ->
+    ``("WI_v2", "1.0")``).
+    """
+    stem = Path(str(name)).name
+    if stem.lower().endswith(".md"):
+        stem = stem[:-3]
+    idx = max(stem.rfind("_v"), stem.rfind("_V"))
+    if idx > 0:
+        candidate = stem[idx + 2 :]
+        if _VERSION_TOKEN_RE.match(candidate):
+            return stem[:idx], candidate
+    return stem, None
+
+
+def _safe_path_component(value: str) -> str:
+    """Make a doc_id / version usable as ONE directory name (no traversal)."""
+    cleaned = _UNSAFE_PATH_CHARS_RE.sub("_", str(value)).strip(" .")
+    return cleaned or "_"
+
+
+def _norm_path(path) -> str:
+    """Comparable absolute path (case-insensitive on Windows, no resolve())."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _clear_readonly(path: Path) -> None:
+    try:
+        mode = os.stat(path).st_mode
+        if not mode & stat.S_IWRITE:
+            os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _is_cross_device(exc: OSError) -> bool:
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == _WIN_ERROR_NOT_SAME_DEVICE
+
+
+def _copy_verify_move(src: Path, dst: Path, retries: int) -> Path:
+    """Cross-volume move: copy, verify the hash, then remove the source.
+
+    If the source cannot be removed the verified copy is removed again, so the
+    file always ends up in exactly one place — where it was on failure.
+    """
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.partial")
+    shutil.copy2(src, tmp)
+    try:
+        if _file_sha256(tmp) != _file_sha256(src):
+            raise OSError(f"copy verification failed for {src}")
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    for attempt in range(retries):
+        try:
+            _clear_readonly(src)
+            os.unlink(src)
+            return dst
+        except PermissionError:
+            if attempt < retries - 1:
+                time.sleep(_MOVE_BASE_DELAY * (attempt + 1))
+                continue
+            try:
+                os.unlink(dst)  # our own copy; the original stays in place
+            except OSError:
+                logger.error("Archive copy %s left behind; original %s kept", dst, src)
+            raise
+
+
+def safe_move_file(src, dst, retries: int = _MOVE_RETRIES) -> Path:
+    """Move ``src`` to ``dst`` without ever losing or overwriting a file.
+
+    Same volume: a rename retried on PermissionError (antivirus / indexer
+    locks on Windows NTFS), with the same back-off as ``src.utils.safe_io``.
+    Different volume: copy + SHA-256 verify + remove source.  Never overwrites
+    an existing ``dst``.  Raises OSError on failure; ``src`` is then untouched.
+    """
+    src, dst = Path(src), Path(dst)
+    if not src.is_file():
+        raise FileNotFoundError(str(src))
+    if dst.exists():
+        raise FileExistsError(str(dst))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(retries):
+        try:
+            os.rename(src, dst)
+            return dst
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            logger.warning(
+                "PermissionError moving %s (attempt %d/%d), retrying...",
+                src, attempt + 1, retries,
+            )
+            _clear_readonly(src)
+            time.sleep(_MOVE_BASE_DELAY * (attempt + 1))
+        except OSError as exc:
+            if _is_cross_device(exc):
+                return _copy_verify_move(src, dst, retries)
+            raise
+    raise OSError(f"could not move {src}")  # pragma: no cover - loop always returns/raises
 
 
 # ============================================================
@@ -81,18 +249,30 @@ class MarkdownStorageManager:
     Enforces POC document limit of 20 documents.
     """
 
-    def __init__(self, base_path: str = "markdown_storage"):
+    def __init__(
+        self,
+        base_path: str = "markdown_storage",
+        index_sync: Optional[Callable] = None,
+    ):
         """
         Initialize the Markdown Storage Manager.
 
         Args:
             base_path: Base directory for markdown storage
+            index_sync: Optional callback ``(event, doc_id, markdown_path)``
+                invoked after a version update (event "updated") or an obsolete
+                (event "obsoleted") so the search index can follow.  Must not
+                block; failures are logged and ignored.  The production
+                singleton (markdown_store_service.get_markdown_store) wires the
+                vector-index hook; ad-hoc instances (tests, scripts) do not.
         """
         self.base_path = Path(base_path)
         self.documents_path = self.base_path / "documents"
         self.metadata_path = self.base_path / "metadata"
         self.ocr_artifacts_path = self.base_path / "ocr_artifacts"
         self.index_path = self.base_path / "index"
+        self.archive_path = self.base_path / ARCHIVE_DIRNAME
+        self.index_sync = index_sync
 
         self.registry_file = self.metadata_path / "document_registry.json"
 
@@ -336,6 +516,15 @@ class MarkdownStorageManager:
         filename = f"{doc_id}_v{new_version}.md"
         file_path = self.documents_path / doc_type / filename
 
+        # A record must never be overwritten (ISO 13485 4.2.5).  If the target
+        # file already exists (same version string submitted again, or a file
+        # left behind earlier) move it into the archive first; if that is not
+        # possible, refuse the update instead of destroying the old content.
+        if file_path.exists():
+            pre_error = self._archive_colliding_file(doc_entry, file_path, new_version)
+            if pre_error:
+                return {"success": False, "error": pre_error}
+
         # Write markdown content with atomic write
         atomic_write_text(file_path, markdown_content)
 
@@ -363,48 +552,28 @@ class MarkdownStorageManager:
         self.registry["documents"][doc_index] = doc_entry
         self._save_registry()
 
-        # v2.6.0: Clean up old version files after successful version update
-        # Keep the version entry in registry for audit trail, but delete actual files
-        for old_ver in doc_entry.get("versions", [])[
-            :-1
-        ]:  # All versions except the latest
-            if old_ver.get("files_removed"):
-                continue  # Already cleaned up
+        # The new version is committed.  Superseded versions are now moved
+        # into the archive (v2.6.0 deleted them — that destroyed controlled
+        # records).  Archive problems never fail the update: the file stays
+        # where it was, the entry records the error, a warning is logged, and
+        # the next update/obsolete retries.
+        protected = self._protected_paths(extra=[file_path, original_file])
+        archive = self._archive_versions(
+            doc_id, doc_entry.get("versions", [])[:-1], protected
+        )
+        if archive["snapshots"]:
+            try:
+                self._save_registry()
+            except Exception as exc:
+                logger.warning(
+                    "Registry save after archiving %s failed (%s) — moving files back",
+                    doc_id, exc,
+                )
+                self._rollback_archive(archive)
+                archive["errors"].append(f"registry save failed, archive rolled back: {exc}")
+                archive["files"] = []
 
-            # Delete old markdown file
-            old_md_path = old_ver.get("markdown_path", "")
-            if old_md_path:
-                full_md_path = self.base_path / old_md_path
-                if full_md_path.exists():
-                    try:
-                        full_md_path.unlink()
-                        logger.info(
-                            f"v2.6.0: Deleted old version markdown: {old_md_path}"
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to delete old markdown {old_md_path}: {e}"
-                        )
-
-            # Delete old original file
-            old_orig = old_ver.get("original_file", "")
-            if old_orig:
-                old_orig_path = Path(old_orig)
-                if not old_orig_path.is_absolute():
-                    old_orig_path = Path.cwd() / old_orig
-                if old_orig_path.exists():
-                    try:
-                        old_orig_path.unlink()
-                        logger.info(f"v2.6.0: Deleted old version original: {old_orig}")
-                    except Exception as e:
-                        logger.warning(f"Failed to delete old original {old_orig}: {e}")
-
-            # Mark as cleaned up (keep entry for audit)
-            old_ver["files_removed"] = True
-            old_ver["files_removed_at"] = datetime.now().isoformat()
-
-        # Save registry again with files_removed flags
-        self._save_registry()
+        self._notify_index("updated", doc_id, str(file_path))
 
         return {
             "success": True,
@@ -412,7 +581,285 @@ class MarkdownStorageManager:
             "version": new_version,
             "previous_version": previous_version,
             "hash": content_hash,
+            "files_archived": archive["files"],
+            "files_archived_count": len(archive["files"]),
+            "archive_path": self._doc_archive_path_if_any(doc_id),
+            "archive_errors": archive["errors"],
         }
+
+    # ------------------------------------------------------------------
+    # Archive helpers (feedback 1207, bug 9) — files are moved, never deleted
+    # ------------------------------------------------------------------
+
+    def _doc_archive_root(self, doc_id: str) -> Path:
+        return self.archive_path / _safe_path_component(doc_id)
+
+    def _doc_archive_path_if_any(self, doc_id: str) -> Optional[str]:
+        root = self._doc_archive_root(doc_id)
+        return str(root) if root.is_dir() else None
+
+    def _new_archive_dir(self, doc_id: str, version: str) -> Path:
+        """Create a fresh, never-reused directory for one archive operation."""
+        base = self._doc_archive_root(doc_id) / f"v{_safe_path_component(version)}"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        n = 0
+        while True:
+            candidate = base / (stamp if n == 0 else f"{stamp}-{n}")
+            try:
+                candidate.mkdir(parents=True, exist_ok=False)
+                return candidate
+            except FileExistsError:
+                n += 1
+
+    @staticmethod
+    def _resolve_original_path(original_file: str) -> Optional[Path]:
+        """Same resolution the v2.6.0/v2.7.0 cleanup used (cwd-relative)."""
+        if not original_file:
+            return None
+        path = Path(original_file)
+        if not path.is_absolute():
+            path = Path.cwd() / original_file
+        return path if path.is_file() else None
+
+    @staticmethod
+    def _find_version_entry(doc_entry: dict, version: Optional[str]) -> Optional[dict]:
+        """Latest version entry with this version string (None if absent)."""
+        for ver in reversed(doc_entry.get("versions", [])):
+            if ver.get("version") == version:
+                return ver
+        return None
+
+    def _protected_paths(
+        self, exclude_doc_id: Optional[str] = None, extra: Iterable = ()
+    ) -> set:
+        """Files that must stay in the active area: the current version of
+        every non-obsolete document (a shared upload must not be archived away
+        from under another document) plus ``extra``."""
+        out = set()
+        for doc in self.registry.get("documents", []):
+            if doc.get("doc_id") == exclude_doc_id or doc.get("status") == "obsolete":
+                continue
+            cur = self._find_version_entry(doc, doc.get("current_version"))
+            if not cur or cur.get("archived"):
+                continue
+            if cur.get("markdown_path"):
+                out.add(_norm_path(self.base_path / cur["markdown_path"]))
+            orig = self._resolve_original_path(cur.get("original_file", ""))
+            if orig is not None:
+                out.add(_norm_path(orig))
+        for item in extra:
+            if item:
+                out.add(_norm_path(item))  # relative -> cwd, as _resolve_original_path
+        return out
+
+    def _move_to_archive(self, src: Path, dst: Path, errors: list, label: str) -> bool:
+        try:
+            safe_move_file(src, dst)
+            return True
+        except Exception as exc:
+            logger.warning("Archive move failed (%s): %s -> %s: %s", label, src, dst, exc)
+            errors.append(f"{label} {src}: {exc}")
+            return False
+
+    def _archive_version_files(
+        self,
+        doc_id: str,
+        ver: dict,
+        protected: set,
+        include_uploads_copy: bool = False,
+    ) -> dict:
+        """Move whatever of ONE version is still in the active area into a
+        fresh archive directory and record it in ``ver`` (mutated in place).
+
+        Each file is handled independently; a failed move leaves that file in
+        place and is recorded in ``ver["archive_errors"]``.
+        """
+        moved: list = []
+        errors: list = []
+        now = datetime.now().isoformat()
+        version = str(ver.get("version") or "unknown")
+        archive_dir: Optional[Path] = None
+
+        def target_dir() -> Path:
+            nonlocal archive_dir
+            if archive_dir is None:
+                archive_dir = self._new_archive_dir(doc_id, version)
+            return archive_dir
+
+        # 1. Markdown conversion (the controlled content itself)
+        md_rel = ver.get("markdown_path") or ""
+        if md_rel and not ver.get("archived"):
+            md_src = self.base_path / md_rel
+            if md_src.is_file():
+                if _norm_path(md_src) in protected:
+                    logger.info("Archive: %s is used by a current version — left in place", md_src)
+                else:
+                    dst = target_dir() / md_src.name
+                    if self._move_to_archive(md_src, dst, errors, "markdown"):
+                        rel = str(dst.relative_to(self.base_path))
+                        ver["archived_from_markdown_path"] = md_rel
+                        ver["markdown_path"] = rel
+                        ver["archive_markdown_path"] = rel
+                        ver["archived"] = True
+                        ver["archived_at"] = now
+                        # Legacy key: "no longer in the active area" (readers use it
+                        # only as a superseded marker).  NOT "gone": see `archived`.
+                        ver["files_removed"] = True
+                        ver["files_removed_at"] = now
+                        moved.append((md_src, dst))
+
+        # 2. Original upload
+        orig_src = None
+        if not ver.get("archive_original_path"):
+            orig_src = self._resolve_original_path(ver.get("original_file", ""))
+            if orig_src is not None and _norm_path(orig_src) in protected:
+                logger.info("Archive: %s is used by a current version — left in place", orig_src)
+                orig_src = None
+            if orig_src is not None:
+                dst = target_dir() / "original" / orig_src.name
+                if self._move_to_archive(orig_src, dst, errors, "original"):
+                    ver["archive_original_path"] = str(dst.relative_to(self.base_path))
+                    moved.append((orig_src, dst))
+
+        # 3. Separate uploads/ copy (obsolete only, as v2.7.0 handled it)
+        orig_name = Path(ver.get("original_file") or "").name
+        if include_uploads_copy and orig_name and not ver.get("archive_uploads_path"):
+            up_src = Path("uploads") / orig_name
+            already = {_norm_path(s) for s, _ in moved}
+            if (
+                up_src.is_file()
+                and _norm_path(up_src) not in already
+                and _norm_path(up_src) not in protected
+            ):
+                dst = target_dir() / "uploads" / up_src.name
+                if self._move_to_archive(up_src, dst, errors, "upload copy"):
+                    ver["archive_uploads_path"] = str(dst.relative_to(self.base_path))
+                    moved.append((up_src, dst))
+
+        if errors:
+            ver["archive_errors"] = errors
+            ver["archive_errors_at"] = now
+        elif moved:
+            ver.pop("archive_errors", None)
+            ver.pop("archive_errors_at", None)
+
+        # Do not leave an empty timestamp directory behind when nothing moved.
+        if archive_dir is not None and not moved:
+            try:
+                for sub in ("original", "uploads"):
+                    if (archive_dir / sub).is_dir() and not any((archive_dir / sub).iterdir()):
+                        (archive_dir / sub).rmdir()
+                if not any(archive_dir.iterdir()):
+                    archive_dir.rmdir()
+            except OSError:
+                pass
+        return {"moved": moved, "errors": errors}
+
+    def _archive_versions(
+        self,
+        doc_id: str,
+        versions: list,
+        protected: set,
+        include_uploads_copy: bool = False,
+    ) -> dict:
+        """Archive several version entries; returns what is needed to report
+        the result or roll it back (``moved`` pairs + entry snapshots)."""
+        result = {"moved": [], "snapshots": [], "files": [], "errors": []}
+        for ver in versions:
+            snapshot = copy.deepcopy(ver)
+            r = self._archive_version_files(doc_id, ver, protected, include_uploads_copy)
+            if ver != snapshot:
+                result["snapshots"].append((ver, snapshot))
+            result["moved"].extend(r["moved"])
+            result["files"].extend(str(dst) for _, dst in r["moved"])
+            result["errors"].extend(r["errors"])
+        return result
+
+    def _rollback_archive(self, archive: dict) -> None:
+        """Undo an archive pass whose registry update could not be persisted,
+        so the index on disk never points at a file that is not there."""
+        for src, dst in reversed(archive.get("moved", [])):
+            try:
+                safe_move_file(dst, src)
+            except Exception as exc:
+                logger.error(
+                    "Rollback failed: archived file %s could not be moved back to %s: %s",
+                    dst, src, exc,
+                )
+        for ver, snapshot in archive.get("snapshots", []):
+            ver.clear()
+            ver.update(snapshot)
+
+    def _archive_colliding_file(
+        self, doc_entry: dict, file_path: Path, new_version: str
+    ) -> Optional[str]:
+        """Move an existing file at the new version's target path into the
+        archive before it would be overwritten.  Returns an error string when
+        that is not possible (the caller then refuses the update)."""
+        doc_id = doc_entry["doc_id"]
+        target = _norm_path(file_path)
+        owners = [
+            v for v in doc_entry.get("versions", [])
+            if v.get("markdown_path") and _norm_path(self.base_path / v["markdown_path"]) == target
+        ]
+        label_version = str(owners[-1].get("version")) if owners else f"{new_version}-unregistered"
+        snapshots = [(v, copy.deepcopy(v)) for v in owners]
+        errors: list = []
+        dst = self._new_archive_dir(doc_id, label_version) / file_path.name
+        if not self._move_to_archive(file_path, dst, errors, "existing file"):
+            try:
+                dst.parent.rmdir()
+            except OSError:
+                pass
+            return (
+                f"Cannot add version {new_version} of {doc_id}: {file_path.name} already "
+                f"exists and could not be archived ({'; '.join(errors)}). Nothing was overwritten."
+            )
+        now = datetime.now().isoformat()
+        rel = str(dst.relative_to(self.base_path))
+        for v in owners:
+            v["archived_from_markdown_path"] = v.get("markdown_path")
+            v["markdown_path"] = rel
+            v["archive_markdown_path"] = rel
+            v["archived"] = True
+            v["archived_at"] = now
+            v["files_removed"] = True
+            v["files_removed_at"] = now
+        if owners:
+            try:
+                self._save_registry()
+            except Exception as exc:
+                self._rollback_archive({"moved": [(file_path, dst)], "snapshots": snapshots})
+                return f"Cannot add version {new_version} of {doc_id}: registry update failed ({exc})."
+        else:
+            logger.warning(
+                "Unregistered file %s was in the way of %s v%s — archived to %s",
+                file_path, doc_id, new_version, dst,
+            )
+        return None
+
+    def get_version_file_state(self, ver_entry: dict) -> str:
+        """Where a version's markdown is: "active", "archived", "removed"
+        (physically deleted by the pre-2026-12 cleanup) or "missing"."""
+        md = ver_entry.get("markdown_path")
+        exists = bool(md) and (self.base_path / md).is_file()
+        if ver_entry.get("archived"):
+            return "archived" if exists else "missing"
+        if exists:
+            return "active"
+        if ver_entry.get("files_removed"):
+            return "removed"
+        return "missing"
+
+    def _notify_index(self, event: str, doc_id: str, markdown_path: Optional[str] = None) -> None:
+        """Tell the search index about a version change; never raises."""
+        hook = getattr(self, "index_sync", None)
+        if hook is None:
+            return
+        try:
+            hook(event, doc_id, markdown_path)
+        except Exception as exc:
+            logger.warning("Index sync hook failed (%s %s): %s", event, doc_id, exc)
 
     def get_document(self, doc_id: str, version: Optional[str] = None) -> dict:
         """
@@ -435,13 +882,10 @@ class MarkdownStorageManager:
         if doc_entry is None:
             return {"success": False, "error": f"Document {doc_id} not found"}
 
-        # Find version
+        # Find version — the LATEST entry with that version string, so a
+        # re-submitted version (whose older entry was archived) reads current.
         target_version = version or doc_entry["current_version"]
-        version_entry = None
-        for v in doc_entry["versions"]:
-            if v["version"] == target_version:
-                version_entry = v
-                break
+        version_entry = self._find_version_entry(doc_entry, target_version)
 
         if version_entry is None:
             return {
@@ -449,10 +893,16 @@ class MarkdownStorageManager:
                 "error": f"Version {target_version} not found for {doc_id}",
             }
 
-        # Read content
+        # Read content.  Archived versions keep a readable markdown_path that
+        # points into <base_path>/_archive, so superseded and obsolete
+        # versions stay retrievable (ISO 13485 4.2.5).
         file_path = self.base_path / version_entry["markdown_path"]
         if not file_path.exists():
-            return {"success": False, "error": f"Markdown file not found: {file_path}"}
+            file_state = self.get_version_file_state(version_entry)
+            error = f"Markdown file not found: {file_path}"
+            if file_state == "removed":
+                error += " (physically deleted by the pre-2026-12 version cleanup)"
+            return {"success": False, "error": error, "file_state": file_state}
 
         with open(file_path, "r", encoding="utf-8") as f:
             content = f.read()
@@ -471,6 +921,8 @@ class MarkdownStorageManager:
                 "ocr_provider": version_entry["ocr_provider"],
                 "ocr_confidence": version_entry["ocr_confidence"],
                 "hash": version_entry["hash"],
+                "archived": bool(version_entry.get("archived")),
+                "archived_at": version_entry.get("archived_at"),
             },
         }
 
@@ -544,7 +996,9 @@ class MarkdownStorageManager:
         """
         v2.7.0: Mark a document as obsolete (作廢).
         - Sets status to 'obsolete'
-        - Deletes all markdown files and original uploaded files
+        - 2026-12: MOVES every version's markdown, original upload and the
+          uploads/ copy into <base_path>/_archive/<doc_id>/... (v2.7.0 deleted
+          them, destroying controlled records — ISO 13485 4.2.4 g / 4.2.5)
         - Keeps the registry entry as an audit record
         - Records obsolete metadata (reason, who, when)
 
@@ -554,7 +1008,10 @@ class MarkdownStorageManager:
             user_id: User who performed the action
 
         Returns:
-            Dict with 'success', 'doc_id', 'title', 'files_deleted' keys
+            Dict with 'success', 'doc_id', 'title', 'doc_type', 'version',
+            'reason', 'files_archived', 'files_archived_count', 'archive_path',
+            'archive_errors'.  Legacy keys 'files_deleted' / 'files_deleted_count'
+            are kept for callers but are always [] / 0: nothing is deleted.
         """
         # Find document
         doc_entry = None
@@ -571,57 +1028,20 @@ class MarkdownStorageManager:
         if doc_entry.get("status") == "obsolete":
             return {"success": False, "error": f"文件 {doc_id} 已經是作廢狀態"}
 
-        # Collect info before deletion
+        # Collect info before archiving
         title = doc_entry.get("title", "")
         doc_type = doc_entry.get("doc_type", "OTHER")
         current_version = doc_entry.get("current_version", "")
-        files_deleted = []
+        doc_snapshot = copy.deepcopy(doc_entry)
 
-        # Delete all version files (markdown + original)
-        for ver in doc_entry.get("versions", []):
-            if ver.get("files_removed"):
-                continue  # Already cleaned up by version update
-
-            # Delete markdown file
-            md_path_str = ver.get("markdown_path", "")
-            if md_path_str:
-                full_md_path = self.base_path / md_path_str
-                if full_md_path.exists():
-                    try:
-                        full_md_path.unlink()
-                        files_deleted.append(str(full_md_path))
-                        logger.info(f"v2.7.0 obsolete: Deleted markdown: {md_path_str}")
-                    except Exception as e:
-                        logger.warning(f"Failed to delete markdown {md_path_str}: {e}")
-
-            # Delete original uploaded file
-            orig_file = ver.get("original_file", "")
-            if orig_file:
-                orig_path = Path(orig_file)
-                if not orig_path.is_absolute():
-                    orig_path = Path.cwd() / orig_file
-                if orig_path.exists():
-                    try:
-                        orig_path.unlink()
-                        files_deleted.append(str(orig_path))
-                        logger.info(f"v2.7.0 obsolete: Deleted original: {orig_file}")
-                    except Exception as e:
-                        logger.warning(f"Failed to delete original {orig_file}: {e}")
-
-            # Also try uploads/ directory
-            if orig_file:
-                uploads_path = Path("uploads") / Path(orig_file).name
-                if uploads_path.exists():
-                    try:
-                        uploads_path.unlink()
-                        files_deleted.append(str(uploads_path))
-                        logger.info(f"v2.7.0 obsolete: Deleted upload: {uploads_path}")
-                    except Exception as e:
-                        logger.warning(f"Failed to delete upload {uploads_path}: {e}")
-
-            # Mark version as files removed
-            ver["files_removed"] = True
-            ver["files_removed_at"] = datetime.now().isoformat()
+        # Move every version's files (markdown + original + uploads/ copy) that
+        # is still in the active area into the archive.  A failed move leaves
+        # that file in place and is recorded on the version entry; the
+        # document is obsoleted regardless (status is what blocks its use).
+        protected = self._protected_paths(exclude_doc_id=doc_id)
+        archive = self._archive_versions(
+            doc_id, doc_entry.get("versions", []), protected, include_uploads_copy=True
+        )
 
         # Update document status to obsolete
         doc_entry["status"] = "obsolete"
@@ -629,7 +1049,21 @@ class MarkdownStorageManager:
         doc_entry["obsoleted_by"] = user_id
         doc_entry["obsolete_reason"] = reason
         self.registry["documents"][doc_index] = doc_entry
-        self._save_registry()
+        try:
+            self._save_registry()
+        except Exception:
+            # Keep disk and memory consistent: files back, entry restored.
+            self._rollback_archive(archive)
+            doc_entry.clear()
+            doc_entry.update(doc_snapshot)
+            raise
+
+        if archive["errors"]:
+            logger.warning(
+                "Obsolete %s: %d file(s) could not be archived and stay in place: %s",
+                doc_id, len(archive["errors"]), archive["errors"],
+            )
+        self._notify_index("obsoleted", doc_id, None)
 
         return {
             "success": True,
@@ -637,8 +1071,13 @@ class MarkdownStorageManager:
             "title": title,
             "doc_type": doc_type,
             "version": current_version,
-            "files_deleted": files_deleted,
-            "files_deleted_count": len(files_deleted),
+            # Nothing is deleted any more; keys kept for existing callers.
+            "files_deleted": [],
+            "files_deleted_count": 0,
+            "files_archived": archive["files"],
+            "files_archived_count": len(archive["files"]),
+            "archive_path": self._doc_archive_path_if_any(doc_id),
+            "archive_errors": archive["errors"],
             "reason": reason,
         }
 
@@ -871,6 +1310,7 @@ created_at: {datetime.now().isoformat()}
         doc_type: Optional[str] = None,
         latest_only: bool = True,
         limit: int = 10,
+        include_archived: bool = False,
     ) -> List[dict]:
         """
         Full-text search across all Markdown documents.
@@ -880,6 +1320,11 @@ created_at: {datetime.now().isoformat()}
             doc_type: Filter by document type (optional)
             latest_only: Only search latest version of each document
             limit: Maximum number of results to return
+            include_archived: Also search obsolete documents and archived
+                (superseded) versions.  Off by default: before 2026-12 those
+                files were deleted, so search never returned them, and ISO
+                13485 4.2.4 requires preventing unintended use of obsolete
+                documents.
 
         Returns:
             List of matching documents with snippets
@@ -915,6 +1360,8 @@ created_at: {datetime.now().isoformat()}
             # Filter by doc_type if specified
             if doc_type and doc["doc_type"] != doc_type:
                 continue
+            if not include_archived and doc.get("status") == "obsolete":
+                continue
 
             # Get versions to search
             if latest_only:
@@ -923,6 +1370,8 @@ created_at: {datetime.now().isoformat()}
                 versions_to_search = doc["versions"]
 
             for version_entry in versions_to_search:
+                if not include_archived and version_entry.get("archived"):
+                    continue
                 file_path = self.base_path / version_entry["markdown_path"]
                 if not file_path.exists():
                     continue
@@ -1038,9 +1487,13 @@ created_at: {datetime.now().isoformat()}
                 )
                 continue
 
-            # Search latest version content for references
-            if doc["versions"]:
+            # Search latest version content for references.  Obsolete /
+            # archived content is not a live reference (before 2026-12 those
+            # files were deleted, so they were never reported either).
+            if doc["versions"] and doc.get("status") != "obsolete":
                 latest_version = doc["versions"][-1]
+                if latest_version.get("archived"):
+                    continue
                 file_path = self.base_path / latest_version["markdown_path"]
                 if file_path.exists():
                     try:
@@ -1073,7 +1526,11 @@ created_at: {datetime.now().isoformat()}
             Document entry if found, None otherwise
         """
         for doc in self.registry["documents"]:
+            if doc.get("status") == "obsolete":
+                continue  # pre-2026-12 these files were deleted; keep that behaviour
             for version in doc["versions"]:
+                if version.get("archived"):
+                    continue
                 # Check if the version's markdown file contains this hash
                 file_path = self.base_path / version["markdown_path"]
                 if file_path.exists():
@@ -1091,7 +1548,9 @@ created_at: {datetime.now().isoformat()}
                         continue
         return None
 
-    def get_original_file_path(self, doc_id: str, version: str = None) -> Optional[str]:
+    def get_original_file_path(
+        self, doc_id: str, version: str = None, include_archived: bool = False
+    ) -> Optional[str]:
         """
         v2.5.4: Resolve the original uploaded file path for a document.
         Searches multiple locations: direct path, uploads/, mock-data/.
@@ -1099,6 +1558,10 @@ created_at: {datetime.now().isoformat()}
         Args:
             doc_id: Document identifier
             version: Specific version (None = latest)
+            include_archived: Return the archived original of a superseded
+                version / obsolete document.  Off by default so download
+                listings keep offering only current, non-obsolete files
+                (ISO 13485 4.2.4 g: prevent unintended use of obsolete documents).
 
         Returns:
             Absolute path to the original file if found, None otherwise
@@ -1114,19 +1577,27 @@ created_at: {datetime.now().isoformat()}
 
         # Find the requested version
         if version:
-            ver_entry = None
-            for v in doc_entry["versions"]:
-                if v["version"] == version:
-                    ver_entry = v
-                    break
+            ver_entry = self._find_version_entry(doc_entry, version)
             if not ver_entry:
                 return None
         else:
             # v2.6.0: Get latest version that hasn't been cleaned up
             ver_entry = doc_entry["versions"][-1]
 
-        # v2.6.0: If files were removed (old version cleanup), return None
-        if ver_entry.get("files_removed"):
+        # 2026-12: archived originals live under <base_path>/_archive.
+        if ver_entry.get("archive_original_path"):
+            if not include_archived:
+                return None
+            archived = self.base_path / ver_entry["archive_original_path"]
+            return str(archived.resolve()) if archived.is_file() else None
+        # v2.6.0/v2.7.0 legacy entry: the file was physically deleted.
+        if ver_entry.get("files_removed") and not ver_entry.get("archived"):
+            return None
+        # Superseded / obsolete whose original could not be moved: still not
+        # offered as a current file unless explicitly requested.
+        if not include_archived and (
+            ver_entry.get("archived") or doc_entry.get("status") == "obsolete"
+        ):
             return None
 
         original_file = ver_entry.get("original_file", "")
@@ -1376,6 +1847,8 @@ created_at: {datetime.now().isoformat()}
                 continue
 
             latest_version = doc["versions"][-1]
+            if latest_version.get("archived"):
+                continue  # superseded content is not an active reference
             file_path = self.base_path / latest_version["markdown_path"]
             if not file_path.exists():
                 continue

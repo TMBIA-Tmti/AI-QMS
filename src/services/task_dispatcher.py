@@ -69,6 +69,32 @@ def _update_task(task_id: str, **kwargs) -> None:
             _task_registry[task_id]["updated_at"] = datetime.now().isoformat()
 
 
+# Strong references to the running background tasks.  The event loop keeps only
+# weak references, so a task nobody holds can be garbage-collected before it
+# finishes — the document would then stay in "parsing"/"indexing" forever.
+_background_tasks: "set[asyncio.Task]" = set()
+
+
+def _spawn_background(coro, task_id: str) -> "asyncio.Task":
+    """Start ``coro`` as a task that is kept alive until it finishes."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+
+    def _done(finished: "asyncio.Task") -> None:
+        _background_tasks.discard(finished)
+        if finished.cancelled():
+            _update_task(task_id, status="cancelled")
+            return
+        # Reading the exception marks it as retrieved (no "Task exception was
+        # never retrieved" noise); the coroutine has already recorded the failure.
+        exc = finished.exception()
+        if exc is not None:
+            logger.error("[dispatch] 背景任務失敗 task_id=%s：%s", task_id, exc)
+
+    task.add_done_callback(_done)
+    return task
+
+
 # ============================================================
 # 文件解析任務（Phase 2a Stub）
 # ============================================================
@@ -225,13 +251,13 @@ async def dispatch_parse(
             )
         except ImportError:
             logger.warning("Celery 未安裝，降級至 asyncio 執行")
-            asyncio.create_task(
-                _parse_document_async(task_id, doc_id, filepath, user_id)
+            _spawn_background(
+                _parse_document_async(task_id, doc_id, filepath, user_id), task_id
             )
     else:
         # Standalone 模式：asyncio 直接執行
-        asyncio.create_task(
-            _parse_document_async(task_id, doc_id, filepath, user_id)
+        _spawn_background(
+            _parse_document_async(task_id, doc_id, filepath, user_id), task_id
         )
         logger.info("[dispatch] asyncio 解析任務已建立：task_id=%s", task_id)
 
@@ -273,12 +299,12 @@ async def dispatch_index(
             )
         except ImportError:
             logger.warning("Celery 未安裝，降級至 asyncio 執行")
-            asyncio.create_task(
-                _index_document_async(task_id, doc_id, content, user_id)
+            _spawn_background(
+                _index_document_async(task_id, doc_id, content, user_id), task_id
             )
     else:
-        asyncio.create_task(
-            _index_document_async(task_id, doc_id, content, user_id)
+        _spawn_background(
+            _index_document_async(task_id, doc_id, content, user_id), task_id
         )
         logger.info("[dispatch] asyncio 建圖任務已建立：task_id=%s", task_id)
 
@@ -318,8 +344,15 @@ async def recover_pending_tasks() -> int:
     try:
         from src.database.sqlite_backend import get_db
         db = get_db()
+        # ``filepath`` lives in document_versions, not in documents — the old
+        # query (SELECT doc_id, filepath FROM documents) raised "no such
+        # column", so recovery silently never ran.  Use the newest version.
         stuck_docs = db.execute(
-            "SELECT doc_id, filepath FROM documents WHERE parse_status IN ('parsing','indexing')",
+            "SELECT d.doc_id AS doc_id, "
+            "       (SELECT v.filepath FROM document_versions v "
+            "         WHERE v.doc_id = d.doc_id ORDER BY v.id DESC LIMIT 1) AS filepath "
+            "  FROM documents d "
+            " WHERE d.parse_status IN ('parsing','indexing')",
             fetch="all",
         )
     except Exception as e:
@@ -332,7 +365,7 @@ async def recover_pending_tasks() -> int:
     recovered = 0
     for doc in stuck_docs:
         doc_id = doc["doc_id"]
-        filepath = doc.get("filepath", "")
+        filepath = doc.get("filepath") or ""
         logger.warning(
             "恢復卡住的任務：doc_id=%s status=parsing/indexing", doc_id
         )

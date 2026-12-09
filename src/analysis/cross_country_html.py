@@ -4,7 +4,7 @@ AI-QMS — Phase 2: Cross-Country ISO 13485 Comparison Table (Deterministic Rend
 
 Loads all RegulationProfile JSONs from data/regulations/ and renders a self-contained
 HTML file with:
-  - Rows  = ISO 13485:2016 clauses (71 rows)
+  - Rows  = ISO 13485:2016 clauses (one row per checklist clause — 67)
   - Cols  = Countries/regulations (up to 32)
   - Cells = MappingStatus badge  ✅ full | ⚠️ partial | ❌ na | ➕ exceeds | 🔲 not_analyzed
   - Frozen left column (clause #) + frozen top header row
@@ -15,6 +15,7 @@ HTML file with:
 
 from __future__ import annotations
 
+import html as _html
 import json
 import logging
 from pathlib import Path
@@ -103,11 +104,44 @@ def _profile_to_dict(profile: object) -> dict:
     }
 
 
+def _text(value) -> str:
+    """Profile values come from crawled / model-built JSON: any type, maybe null."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
+def _mapping_dict(profile: dict) -> dict:
+    """``profile["iso_mapped"]`` when it is a dict, else ``{}``."""
+    mapped = profile.get("iso_mapped") if isinstance(profile, dict) else None
+    return mapped if isinstance(mapped, dict) else {}
+
+
+def _status_of(mapping) -> Optional[str]:
+    """The status string of one clause mapping (None when absent / malformed)."""
+    status = mapping.get("status") if isinstance(mapping, dict) else None
+    return status if isinstance(status, str) else None
+
+
+# A real judgement outranks "the regulation does not address it" ("na"), which
+# outranks "never analysed" (a failed model batch or the 7.3.1 placeholder).
+def _status_rank(status: Optional[str]) -> int:
+    if status in ("full", "partial", "exceeds"):
+        return 2
+    if status == "na":
+        return 1
+    return 0
+
+
 def _count_non_na(profile_dict: dict) -> int:
-    """Count non-na clauses in a profile dict."""
+    """Count clauses with a real judgement (not "na", not "not_analyzed").
+
+    Used to pick the primary of two profiles for one country: counting
+    "not_analyzed" let a crawl whose every batch failed replace a good profile.
+    """
     return sum(
-        1 for m in profile_dict.get("iso_mapped", {}).values()
-        if m.get("status") != "na"
+        1 for m in _mapping_dict(profile_dict).values()
+        if _status_rank(_status_of(m)) == 2
     )
 
 
@@ -134,26 +168,34 @@ def _merge_country_profiles_for_display(primary: dict, secondary: dict) -> dict:
             merged["source_url"] = secondary_url
 
     # Merge unique_requirements: union deduped by first 40 chars of title_en
+    # (crawled JSON: skip entries that are not objects, tolerate null titles).
+    if not isinstance(merged.get("unique_requirements"), list):
+        merged["unique_requirements"] = []
     existing_reqs = {
-        r.get("title_en", "")[:40].lower().strip()
-        for r in merged.get("unique_requirements", [])
+        _text(r.get("title_en"))[:40].lower().strip()
+        for r in merged["unique_requirements"]
+        if isinstance(r, dict)
     }
-    for req in secondary.get("unique_requirements", []):
-        key = req.get("title_en", "")[:40].lower().strip()
+    secondary_reqs = secondary.get("unique_requirements")
+    for req in secondary_reqs if isinstance(secondary_reqs, list) else []:
+        if not isinstance(req, dict):
+            continue
+        key = _text(req.get("title_en"))[:40].lower().strip()
         if key and key not in existing_reqs:
             existing_reqs.add(key)
-            merged.setdefault("unique_requirements", []).append(req)
+            merged["unique_requirements"].append(req)
 
-    # For clauses: if primary has "na" but secondary has a real mapping, use secondary's
-    secondary_iso = secondary.get("iso_mapped", {})
-    merged_iso = dict(merged.get("iso_mapped", {}))
+    # For clauses: the secondary's mapping replaces the primary's when it is a
+    # better judgement — a real mapping over "na" / "not_analyzed", and "na"
+    # over "not_analyzed" (a failed batch is no judgement at all).
+    secondary_iso = _mapping_dict(secondary)
+    merged_iso = dict(_mapping_dict(merged))
     for clause_id, sec_mapping in secondary_iso.items():
         existing = merged_iso.get(clause_id)
-        sec_status = sec_mapping.get("status") if sec_mapping else None
         if existing is None:
             if sec_mapping is not None:
                 merged_iso[clause_id] = sec_mapping
-        elif existing.get("status") == "na" and sec_status not in ("na", None):
+        elif _status_rank(_status_of(sec_mapping)) > _status_rank(_status_of(existing)):
             merged_iso[clause_id] = sec_mapping
     merged["iso_mapped"] = merged_iso
 
@@ -173,6 +215,30 @@ def _merge_country_profiles_for_display(primary: dict, secondary: dict) -> dict:
     merged["merged_regulation_ids"] = merged_ids
 
     return merged
+
+
+def _to_current_numbering(data: dict, source_name: str = "") -> dict:
+    """Return the profile dict keyed by ISO 13485:2016 clause ids.
+
+    This module reads the profile JSON files directly (not through the
+    ``compliance_rules`` loader), so it has to apply the same rule itself: a
+    file without the numbering stamp was written against the pre-2026-12
+    checklist, where 21 clause ids meant a different requirement.  Rendering it
+    as-is would put those mappings in the wrong table rows.  The file on disk
+    is left untouched.
+    """
+    try:
+        from src.analysis.regulation_profile_migration import (
+            migrate_profile_dict,
+            profile_uses_legacy_numbering,
+        )
+
+        if profile_uses_legacy_numbering(data):
+            migrated, _changed = migrate_profile_dict(data)
+            return migrated
+    except Exception as exc:  # never let one odd file break the whole table
+        logger.warning(f"Could not align clause numbering of {source_name or 'profile'}: {exc}")
+    return data
 
 
 def load_all_profiles(profiles_dir: Path = _DEFAULT_PROFILES_DIR) -> list[dict]:
@@ -204,6 +270,10 @@ def load_all_profiles(profiles_dir: Path = _DEFAULT_PROFILES_DIR) -> list[dict]:
                 continue
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    logger.warning(f"Skipping {p.name}: not a regulation profile object")
+                    continue
+                data = _to_current_numbering(data, p.name)
                 reg_id = data.get("regulation_id", "")
                 if reg_id and reg_id in loaded_ids:
                     continue  # avoid double-loading the same regulation_id
@@ -246,7 +316,7 @@ def load_all_profiles(profiles_dir: Path = _DEFAULT_PROFILES_DIR) -> list[dict]:
                 primary, secondary = existing, p
             by_country[country_key] = _merge_country_profiles_for_display(primary, secondary)
 
-    result = sorted(by_country.values(), key=lambda d: d.get("country_name_en", ""))
+    result = sorted(by_country.values(), key=lambda d: _text(d.get("country_name_en")))
     return result
 
 
@@ -259,22 +329,44 @@ def _get_iso_clauses() -> list[tuple[str, str]]:
         return []
 
 
+def _reg_ids_label(profile: dict) -> str:
+    """"TFDA/TAIWAN": the regulation ids merged into one column (unescaped)."""
+    ids = profile.get("merged_regulation_ids")
+    if not isinstance(ids, list):
+        ids = [profile.get("regulation_id")]
+    return "/".join(_text(x) for x in ids if x)
+
+
+def _confidence_text(confidence) -> str:
+    """``0.85`` → ``"85%"``; a non-numeric value is shown as text (escaped)."""
+    if isinstance(confidence, bool):
+        return ""
+    try:
+        return f"{float(confidence):.0%}"
+    except (TypeError, ValueError):
+        return _esc(confidence)
+
+
 def _cell_html(profile: dict, clause_id: str) -> str:
-    """Generate HTML for one table cell (one country × one clause)."""
-    iso_mapped = profile.get("iso_mapped", {})
-    mapping = iso_mapped.get(clause_id)
-    if not mapping:
+    """Generate HTML for one table cell (one country × one clause).
+
+    Every value comes from profile JSON (crawled or model-built), so each one
+    is escaped and odd types never raise — one bad cell must not lose the page.
+    """
+    mapping = _mapping_dict(profile).get(clause_id)
+    if not mapping or not isinstance(mapping, dict):
         return '<td class="cell-na">❌</td>'
 
-    status = mapping.get("status", "na")
+    status = _status_of(mapping) or "na"
     badge_key = status if status in _STATUS_BADGE else "na"
     badge = _STATUS_BADGE[badge_key]
 
     # Tooltip content
-    rationale = mapping.get("rationale_en", "") or mapping.get("rationale_zh", "")
-    reg_ref = mapping.get("regulation_ref", "")
+    rationale = _text(mapping.get("rationale_en") or mapping.get("rationale_zh"))
+    reg_ref = _text(mapping.get("regulation_ref"))
     confidence = mapping.get("confidence", 0)
-    within_deltas = mapping.get("within_clause_deltas", [])
+    within_deltas = mapping.get("within_clause_deltas")
+    within_deltas = within_deltas if isinstance(within_deltas, list) else []
 
     tooltip_parts = []
     if reg_ref and reg_ref not in ("N/A", ""):
@@ -282,9 +374,13 @@ def _cell_html(profile: dict, clause_id: str) -> str:
     if rationale:
         tooltip_parts.append(f"<b>Rationale:</b> {_esc(rationale[:300])}")
     if confidence:
-        tooltip_parts.append(f"<b>Confidence:</b> {confidence:.0%}")
+        conf_text = _confidence_text(confidence)
+        if conf_text:
+            tooltip_parts.append(f"<b>Confidence:</b> {conf_text}")
     if within_deltas:
-        delta_titles = ", ".join(d.get("title_en", "") for d in within_deltas[:3])
+        delta_titles = ", ".join(
+            _text(d.get("title_en")) for d in within_deltas[:3] if isinstance(d, dict)
+        )
         tooltip_parts.append(f"<b>Deltas:</b> {_esc(delta_titles)}")
 
     tooltip = "<br>".join(tooltip_parts)
@@ -300,14 +396,9 @@ def _cell_html(profile: dict, clause_id: str) -> str:
     return f'<td class="{css_class}">{badge}</td>'
 
 
-def _esc(text: str) -> str:
-    """HTML-escape a string."""
-    return (
-        text.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace('"', "&quot;")
-    )
+def _esc(text) -> str:
+    """HTML-escape any value (``None`` → ``""``), quotes included for attributes."""
+    return _html.escape(_text(text), quote=True)
 
 
 def _unique_reqs_html(profile: dict) -> str:
@@ -316,12 +407,13 @@ def _unique_reqs_html(profile: dict) -> str:
     Shows ALL merged requirements (no [:10] limit) so that content from every
     contributing source (predefined + crawled + semi-official) is visible.
     """
-    reqs = [r for r in profile.get("unique_requirements", [])
-            if not r.get("is_within_clause_delta", False)]
+    all_reqs = profile.get("unique_requirements")
+    reqs = [r for r in (all_reqs if isinstance(all_reqs, list) else [])
+            if isinstance(r, dict) and not r.get("is_within_clause_delta", False)]
     if not reqs:
         return ""
     items = "".join(
-        f'<li><b>{_esc(r.get("title_en", ""))}</b>: {_esc(r.get("requirement_en", "")[:200])}</li>'
+        f'<li><b>{_esc(r.get("title_en"))}</b>: {_esc(_text(r.get("requirement_en"))[:200])}</li>'
         for r in reqs  # No [:10] limit — show all merged requirements
     )
     return (
@@ -429,28 +521,19 @@ def generate_html(
     warning_html = ""
     for p in profiles:
         q = p.get("content_quality", "ok")
-        badge = _QUALITY_BADGE.get(q, "")
+        badge = _QUALITY_BADGE.get(q, "") if isinstance(q, str) else ""
         if badge:
             name = p.get("country_name_en", p.get("regulation_id", ""))
-            warning_html += f'<div>{name}: {badge}</div>'
+            warning_html += f'<div>{_esc(name)}: {badge}</div>'
 
     # ── Compute stats ────────────────────────────────────────────────────────
     total_cells = len(profiles) * len(clauses)
-    full_cells = sum(
-        1 for p in profiles
-        for c in clauses
-        if p.get("iso_mapped", {}).get(c[0], {}).get("status") == "full"
-    )
-    partial_cells = sum(
-        1 for p in profiles
-        for c in clauses
-        if p.get("iso_mapped", {}).get(c[0], {}).get("status") == "partial"
-    )
-    exceeds_cells = sum(
-        1 for p in profiles
-        for c in clauses
-        if p.get("iso_mapped", {}).get(c[0], {}).get("status") == "exceeds"
-    )
+    _cell_statuses = [
+        _status_of(_mapping_dict(p).get(c[0])) for p in profiles for c in clauses
+    ]
+    full_cells = _cell_statuses.count("full")
+    partial_cells = _cell_statuses.count("partial")
+    exceeds_cells = _cell_statuses.count("exceeds")
     na_cells = total_cells - full_cells - partial_cells - exceeds_cells
     coverage_pct = (full_cells + partial_cells) / max(total_cells, 1) * 100
 
@@ -470,7 +553,7 @@ def generate_html(
         f'{_esc(p.get("country_name_zh") or p.get("country_name_en", ""))} '
         f'({_esc(p.get("country_name_en", p.get("regulation_id", "")))})<br>'
         f'<span style="font-weight:normal;font-size:10px">'
-        f'{_esc("/".join(filter(None, p.get("merged_regulation_ids", [p.get("regulation_id","")]))))}'
+        f'{_esc(_reg_ids_label(p))}'
         f'</span>'
         f'</th>'
         for p in profiles
@@ -491,7 +574,7 @@ def generate_html(
             f'<tr>'
             f'<td class="clause-cell">'
             f'<span class="clause-id">{_esc(clause_id)}</span><br>'
-            f'<span class="clause-title">{_esc(clause_title[:60])}</span>'
+            f'<span class="clause-title">{_esc(_text(clause_title)[:60])}</span>'
             f'</td>'
             f'{cells}'
             f'</tr>'
@@ -500,7 +583,7 @@ def generate_html(
 
     # ── Unique requirements section ───────────────────────────────────────────
     unique_sections = "".join(
-        f'<div style="margin:4px 0"><b>{_esc(p.get("country_name_en",""))} ({p.get("regulation_id","")}):</b>'
+        f'<div style="margin:4px 0"><b>{_esc(p.get("country_name_en",""))} ({_esc(p.get("regulation_id",""))}):</b>'
         f'{_unique_reqs_html(p)}</div>'
         for p in profiles
         if p.get("unique_requirements")

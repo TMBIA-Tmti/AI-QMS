@@ -20,8 +20,10 @@ Usage in app.py:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
+from pathlib import Path
 from typing import Callable, Optional
 
 from src.analysis.state import (
@@ -33,7 +35,7 @@ from src.analysis.state import (
     PHASE_ORDER,
 )
 from src.analysis.pipeline import AnalysisPipeline
-from src.analysis.comparison_table import ComparisonTable
+from src.analysis.comparison_table import ComparisonTable, count_verdicts
 from src.analysis.risk_matrix import (
     RISK_LEVEL_DISPLAY,
     VERDICT_DISPLAY,
@@ -71,6 +73,9 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "seconds": "秒",
         "verdicts_heading": "### 判定結果分布",
         "no_verdicts": "- （尚無判定結果）",
+        "verdict_pending": "尚無判定",
+        "compliance_rate_line": "符合率：{rate}%（僅計已判定的 {assessed} 項；資料不足／不適用不計入，也不列為缺失）",
+        "compliance_rate_na": "符合率：無已判定的項目，無法計算（資料不足／不適用不計入）",
         "risk_heading": "### 風險等級分布",
         "no_risk": "- （尚無風險評估）",
         "ra_review_heading": "### ⚠️ 需 RA 審查",
@@ -97,6 +102,8 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "critical_gaps_pause": "🔴 發現嚴重差距，已標記需立即關注",
         "evidence_conflict_pause": "⚠️ 交叉驗證有分歧，已標記待人工審查",
         "gap_scan_doc_progress": "執行中... — {done}/{total} 份文件 [{pct}%]",
+        "resume_paused": "分析已暫停，尚未完成（{reason}）",
+        "all_evidence_missing_pause": "第 1 階段在所有項目中都找不到任何證據，請檢查模型與文件後重新分析",
     },
     "en-US": {
         "pipeline_failed": "Pipeline analysis failed",
@@ -110,6 +117,9 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "seconds": "seconds",
         "verdicts_heading": "### Verdict Distribution",
         "no_verdicts": "- (No verdict results yet)",
+        "verdict_pending": "No verdict yet",
+        "compliance_rate_line": "Compliance rate: {rate}% (over the {assessed} assessed items only; insufficient data / not applicable are excluded and are not findings)",
+        "compliance_rate_na": "Compliance rate: no assessed items, cannot be computed (insufficient data / not applicable are excluded)",
         "risk_heading": "### Risk Level Distribution",
         "no_risk": "- (No risk assessment yet)",
         "ra_review_heading": "### ⚠️ Require RA Review",
@@ -135,6 +145,8 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "critical_gaps_pause": "🔴 Critical gaps detected — flagged for immediate attention",
         "evidence_conflict_pause": "⚠️ Cross-verification disagreement — flagged for manual review",
         "gap_scan_doc_progress": "running... — {done}/{total} docs [{pct}%]",
+        "resume_paused": "Analysis paused before completion ({reason})",
+        "all_evidence_missing_pause": "Phase 1 found no evidence in any item — check the model and the documents, then run the analysis again",
     },
     "ja-JP": {
         "pipeline_failed": "分析パイプラインの実行に失敗しました",
@@ -148,6 +160,9 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "seconds": "秒",
         "verdicts_heading": "### 判定結果の分布",
         "no_verdicts": "- （判定結果はまだありません）",
+        "verdict_pending": "未判定",
+        "compliance_rate_line": "適合率：{rate}%（判定済みの {assessed} 件のみで算出。データ不足／適用外は含めず、指摘事項にも数えません）",
+        "compliance_rate_na": "適合率：判定済みの項目がないため算出できません（データ不足／適用外は含めません）",
         "risk_heading": "### リスクレベルの分布",
         "no_risk": "- （リスク評価はまだありません）",
         "ra_review_heading": "### ⚠️ RA レビューが必要",
@@ -173,6 +188,8 @@ _PIPELINE_I18N: dict[str, dict[str, str]] = {
         "critical_gaps_pause": "🔴 重大なギャップを検出 — 即時対応が必要としてフラグ設定",
         "evidence_conflict_pause": "⚠️ 交差検証で意見の相違 — 手動レビュー対象としてフラグ設定",
         "gap_scan_doc_progress": "実行中... — {done}/{total} 件のドキュメント [{pct}%]",
+        "resume_paused": "分析は完了前に一時停止しました（{reason}）",
+        "all_evidence_missing_pause": "フェーズ 1 ですべての項目に証拠が見つかりませんでした。モデルと文書を確認してから再分析してください",
     },
 }
 
@@ -207,6 +224,30 @@ def _t(lang: str, key: str, **fmt) -> str:
 # Module-level send function, set by run_pipeline_analysis() when active.
 # Used by report_api.py for deviation/meta-review announcements via Chainlit.
 _pipeline_send_message_fn: Optional[Callable] = None
+# Where that function has to run.  It sends through the chat session that
+# started the run: Chainlit finds the session in a context variable, and the
+# session lives on the server's event loop.  The announcements are triggered
+# later from other places (a report-API request, a worker thread running the
+# daily audit), so both are recorded together with the function —
+# report_api._dispatch_announcement() starts the coroutine on this loop,
+# inside a copy of this context.
+_pipeline_send_loop: Optional[asyncio.AbstractEventLoop] = None
+_pipeline_send_context: Optional[contextvars.Context] = None
+
+
+def _register_send_message_fn(send_message_fn: Optional[Callable]) -> None:
+    """Record the chat sender together with its event loop and context."""
+    global _pipeline_send_message_fn, _pipeline_send_loop, _pipeline_send_context
+    _pipeline_send_message_fn = send_message_fn
+    if send_message_fn is None:
+        _pipeline_send_loop = None
+        _pipeline_send_context = None
+        return
+    try:
+        _pipeline_send_loop = asyncio.get_running_loop()
+    except RuntimeError:  # called outside a coroutine (tests, scripts)
+        _pipeline_send_loop = None
+    _pipeline_send_context = contextvars.copy_context()
 
 
 # ============================================================
@@ -231,6 +272,15 @@ class PipelineRunResult:
 
         # Summary data for the report
         self.verdict_distribution: dict[str, int] = {}
+        # Explicit tallies over the five verdicts (see comparison_table.count_verdicts).
+        # "insufficient_data" / "not_applicable" are neither findings nor
+        # compliance; the compliance rate is over assessed rows only.
+        self.verdict_counts: dict[str, int] = {v: 0 for v in Verdict.ALL}
+        self.verdict_pending: int = 0
+        self.assessed_rows: int = 0
+        self.unassessed_rows: int = 0
+        self.findings: int = 0
+        self.compliance_rate: Optional[float] = None
         self.risk_distribution: dict[str, int] = {}
         self.flagged_for_ra: int = 0
         self.llm_budget_used: dict = {}
@@ -249,6 +299,19 @@ class PipelineRunResult:
                 or fallback
             )
         return display.get("label_zh") or fallback
+
+    def apply_table_summary(self, summary: dict) -> None:
+        """Copy the verdict / risk tallies of ``ComparisonTable.summary()``."""
+        self.verdict_distribution = summary.get("verdict_distribution", {}) or {}
+        counts = summary.get("verdict_counts") or {}
+        self.verdict_counts = {v: int(counts.get(v, 0) or 0) for v in Verdict.ALL}
+        self.verdict_pending = int(summary.get("verdict_pending", 0) or 0)
+        self.assessed_rows = int(summary.get("assessed_rows", 0) or 0)
+        self.unassessed_rows = int(summary.get("unassessed_rows", 0) or 0)
+        self.findings = int(summary.get("findings", 0) or 0)
+        self.compliance_rate = summary.get("compliance_rate")
+        self.risk_distribution = summary.get("risk_distribution", {}) or {}
+        self.flagged_for_ra = summary.get("flagged_for_ra", 0)
 
     def to_summary_markdown(self) -> str:
         """Generate a summary markdown for inline Chainlit display."""
@@ -271,15 +334,38 @@ class PipelineRunResult:
             _t(lang, "verdicts_heading"),
         ]
 
-        # Verdict distribution
-        for verdict, count in self.verdict_distribution.items():
+        # Verdict distribution — the five verdicts in a fixed order (only those
+        # that occur), then any unknown value, then rows still without one.
+        ordered = [v for v in Verdict.ALL if self.verdict_distribution.get(v)]
+        ordered += [v for v in self.verdict_distribution if v not in Verdict.ALL]
+        for verdict in ordered:
+            count = self.verdict_distribution[verdict]
             display = VERDICT_DISPLAY.get(verdict, {})
             icon = display.get("icon", "❓")
             label = self._label_for_display(display, verdict)
             lines.append(f"- {icon} **{label}**: {count} {items}")
+        if self.verdict_pending:
+            lines.append(
+                f"- ⏳ **{_t(lang, 'verdict_pending')}**: {self.verdict_pending} {items}"
+            )
 
         if not self.verdict_distribution:
             lines.append(_t(lang, "no_verdicts"))
+        else:
+            # Compliance rate over ASSESSED rows only — "insufficient data" and
+            # "not applicable" say nothing about compliance.
+            lines.append("")
+            if self.compliance_rate is not None and self.assessed_rows:
+                lines.append(
+                    _t(
+                        lang,
+                        "compliance_rate_line",
+                        rate=self.compliance_rate,
+                        assessed=self.assessed_rows,
+                    )
+                )
+            else:
+                lines.append(_t(lang, "compliance_rate_na"))
 
         lines.append("")
         lines.append(_t(lang, "risk_heading"))
@@ -432,8 +518,8 @@ async def run_pipeline_analysis(
     model: str = "default",
     mode: ExecutionMode = ExecutionMode.AUTO_RUN,
     standard: str = "ISO_13485",
-    max_tokens_budget: int = 10_000_000_000,
-    max_time_seconds: int = 86400,
+    max_tokens_budget: Optional[int] = None,
+    max_time_seconds: Optional[int] = None,
     source_command: str = "regulatory_list",
     send_message_fn: Optional[Callable] = None,
     phoenix_trace_ctx: Optional[Callable] = None,
@@ -454,8 +540,13 @@ async def run_pipeline_analysis(
         model: LLM model name
         mode: Execution mode
         standard: Regulatory standard to analyze
-        max_tokens_budget: Max LLM token budget (default: no practical limit)
-        max_time_seconds: Max wall-clock seconds for LLM phases (default: 24h)
+        max_tokens_budget: Max LLM token budget.  ``None`` (default) = sized
+            for the run after Phase 0 from rows × document size (see
+            ``pipeline.estimate_run_budget``): one call per clause with up to
+            60,000 characters each needs far more than a fixed budget.  An
+            explicit value is a hard cap.
+        max_time_seconds: Max wall-clock seconds for LLM phases.  ``None``
+            (default) = sized the same way; an explicit value is a hard cap.
         source_command: "regulatory_list" or "regulatory_update"
         send_message_fn: Async callback to send Chainlit messages (optional)
         phoenix_trace_ctx: Phoenix trace context manager (optional)
@@ -467,11 +558,9 @@ async def run_pipeline_analysis(
     Returns:
         PipelineRunResult with all analysis data
     """
-    global _pipeline_send_message_fn
-
     result = PipelineRunResult(lang=lang)
     start_time = time.time()
-    _pipeline_send_message_fn = send_message_fn
+    _register_send_message_fn(send_message_fn)
     pipeline = None
 
     try:
@@ -487,6 +576,12 @@ async def run_pipeline_analysis(
             provider_is_local=bool(provider_info and provider_info.get("is_local", False)),
             provider_info=provider_info,
         )
+        # Register the run as live (as AnalysisPipeline.run() does): the report
+        # API refuses RA writes to a live run, and model calls on worker
+        # threads are attributed to it in the call log.  Released in finally.
+        from src.llm_providers import activate_llm_run
+
+        activate_llm_run(pipeline.state.run_id)
 
         pipeline.state.source_command = source_command
 
@@ -525,15 +620,13 @@ async def run_pipeline_analysis(
             elif phase == Phase.CHECKLIST_VERIFY:
                 await _send_progress(send_message_fn, phase, "done", lang=lang)
             elif phase == Phase.RISK_ASSESSMENT:
-                # Count verdicts
-                verdicts: dict[str, int] = {}
-                for r in rows:
-                    if r.verdict:
-                        verdicts[r.verdict] = verdicts.get(r.verdict, 0) + 1
-                non_compliant = verdicts.get(Verdict.NON_COMPLIANCE, 0)
-                partial = verdicts.get(Verdict.PARTIAL_COMPLIANCE, 0)
-                full = verdicts.get(Verdict.FULL_COMPLIANCE, 0)
-                detail = f"✅ {full} | ⚠️ {partial} | ❌ {non_compliant}"
+                # Count all five verdicts explicitly (icons from VERDICT_DISPLAY):
+                # ✅ full | ⚠️ partial | ❌ non | ⬜ insufficient data | ➖ n/a
+                counts = count_verdicts(rows)["counts"]
+                detail = " | ".join(
+                    f"{VERDICT_DISPLAY.get(v, {}).get('icon', '❓')} {counts[v]}"
+                    for v in Verdict.ALL
+                )
                 await _send_progress(send_message_fn, phase, "done", detail, lang=lang)
             elif phase == Phase.REMEDIATION:
                 await _send_progress(send_message_fn, phase, "done", lang=lang)
@@ -605,6 +698,10 @@ async def run_pipeline_analysis(
         # Instead of running the full pipeline.run(), we step through phases manually
 
         pipeline._state.status = PhaseStatus.RUNNING.value
+        # Run time counts against the budget only while phases execute here;
+        # pipeline.pause() / resume() stop and restart it, and it is stopped
+        # after the loop and on failure.
+        pipeline.start_budget_timer()
 
         for phase in PHASE_ORDER:
             if pipeline.is_paused or pipeline.is_completed:
@@ -612,6 +709,9 @@ async def run_pipeline_analysis(
 
             # Check if this phase should be skipped in current mode
             if pipeline._skip_phase_in_mode(phase):
+                # Move the rows waiting at this phase on, otherwise a skipped
+                # Phase 2 leaves every row short of Phase 3 (no verdicts).
+                pipeline._pass_rows_through_skipped_phase(phase)
                 await _send_progress(
                     send_message_fn, phase, "skip", _t(lang, "skip_not_in_mode"), lang=lang
                 )
@@ -651,8 +751,10 @@ async def run_pipeline_analysis(
                         import queue as _queue
                         _doc_q: _queue.Queue = _queue.Queue()
 
-                        def _on_doc_done(done: int, total: int, doc_id: str) -> None:
-                            _doc_q.put((done, total, doc_id))
+                        def _on_doc_done(
+                            done: int, total: int, doc_id: str, _q: _queue.Queue = _doc_q
+                        ) -> None:
+                            _q.put((done, total, doc_id))
 
                         pipeline._phase1_doc_callback = _on_doc_done
                         _phase_name = _phase_display_name(Phase.GAP_SCAN, lang)
@@ -756,11 +858,17 @@ async def run_pipeline_analysis(
                     )
                     pipeline.resume()
 
+        pipeline.stop_budget_timer()
+        pipeline._save_state()
+
         # Mark completed if we got through all phases
         if (
             not pipeline.is_paused
             and pipeline._state.status == PhaseStatus.RUNNING.value
         ):
+            # Every row of a finished run must carry a verdict and a reason
+            # (a phase that raised above is skipped with ``continue``).
+            pipeline.finalize_rows_without_verdict()
             pipeline._state.status = PhaseStatus.COMPLETED.value
             pipeline._state.completed_at = time.time()
             pipeline._save_state()
@@ -778,19 +886,21 @@ async def run_pipeline_analysis(
 
         # Summary data
         summary = pipeline.get_comparison_table_summary()
-        result.verdict_distribution = summary.get("verdict_distribution", {})
-        result.risk_distribution = summary.get("risk_distribution", {})
-        result.flagged_for_ra = summary.get("flagged_for_ra", 0)
+        result.apply_table_summary(summary)
         result.llm_budget_used = pipeline.state.get_budget().to_dict()
 
-        # Phase 5 verification report — build from flagged rows
+        # Phase 5 verification report — build from flagged rows.
+        # NOTE: ``state.rows`` is a dict keyed by row_id (values are plain dicts),
+        # so iterating it yields key strings and every getattr() below would fall
+        # back to its default — the report was always empty. Use RowState objects.
         try:
-            ver_rows = pipeline.state.rows
+            ver_rows = pipeline.state.get_all_rows()
             flagged_items = [
                 {
                     "clause_id": getattr(r, "clause_id", ""),
                     "doc_id": getattr(r, "doc_id", ""),
                     "verdict": getattr(r, "verdict", ""),
+                    "verdict_basis": getattr(r, "verdict_basis", None),
                     "flagged_for_ra": getattr(r, "flagged_for_ra", False),
                     "verification_rounds": len(getattr(r, "verification_rounds", []) or []),
                 }
@@ -815,6 +925,7 @@ async def run_pipeline_analysis(
         try:
             if pipeline is not None:
                 pipeline._state.status = PhaseStatus.FAILED.value
+                pipeline.stop_budget_timer()
                 pipeline._save_state()
                 result.run_id = pipeline.state.run_id
                 result.state = pipeline.state
@@ -826,6 +937,24 @@ async def run_pipeline_analysis(
                 )
         except Exception as _save_err:
             logger.warning(f"Could not save partial state after failure: {_save_err}")
+    finally:
+        # The phases and the final saves are over (completed, paused, failed,
+        # no items, or the task was cancelled): the run is no longer live, and
+        # its cached interaction log is released, as AnalysisPipeline.run()
+        # does.  Nothing below writes to it; a later resume reopens it.
+        if pipeline is not None:
+            try:
+                from src.llm_providers import deactivate_llm_run
+
+                deactivate_llm_run(pipeline.state.run_id)
+            except Exception as _deact_err:
+                logger.debug("Could not deactivate the run: %s", _deact_err)
+            try:
+                from src.database.interaction_log import close_interaction_log
+
+                close_interaction_log(pipeline.state.run_id)
+            except Exception as _close_err:
+                logger.debug("Could not close the interaction log: %s", _close_err)
 
     result.duration_seconds = time.time() - start_time
     return result
@@ -841,7 +970,7 @@ async def resume_pipeline_analysis(
     llm_completion_fn: Callable,
     model: str = "default",
     send_message_fn: Optional[Callable] = None,
-    lang: str = "zh-TW",
+    lang: Optional[str] = None,
     provider_info: Optional[dict] = None,
 ) -> PipelineRunResult:
     """Resume a previously interrupted pipeline from its saved state file.
@@ -850,31 +979,47 @@ async def resume_pipeline_analysis(
     remaining phases. The underlying pipeline.run() is idempotent — phases
     that already completed are skipped via _phase_already_done().
 
+    Like the live runner, a critical gap or an evidence conflict is announced
+    and the run goes on (``run()`` pauses there the first time the phase
+    runs; calling it again continues with the next phase).  A step-by-step
+    pause is ``success=True`` (``result.state`` is paused).  Any other pause
+    (LLM budget, all evidence missing) ends the call with ``success=False``
+    and an ``error`` that names the reason.
+
     Args:
         state_path: Path to the saved JSON state file
         llm_completion_fn: LLM completion function (non-streaming)
         model: LLM model name (used as fallback in load_from_state)
         send_message_fn: Async callback to send Chainlit messages (optional)
-        lang: Language code for progress messages
-        provider_info: Optional provider info dict (currently informational only)
+        lang: Language of the remaining phases' prompts and of the messages;
+            ``None`` = the language stored with the run.
+        provider_info: Provider info of the session that resumes the run;
+            its ``is_local`` decides the parallelism of the remaining phases
+            (absent → the value stored with the run).
 
     Returns:
         PipelineRunResult populated from the resumed final state
     """
-    global _pipeline_send_message_fn
     from pathlib import Path
 
-    _pipeline_send_message_fn = send_message_fn
-    result = PipelineRunResult(lang=lang)
+    _register_send_message_fn(send_message_fn)
+    result = PipelineRunResult(lang=lang or "zh-TW")
     start_time = time.time()
     pipeline = None
 
     try:
+        is_local = None
+        if provider_info and provider_info.get("is_local") is not None:
+            is_local = bool(provider_info.get("is_local"))
         pipeline = AnalysisPipeline.load_from_state(
             state_path=Path(state_path),
             llm_completion_fn=llm_completion_fn,
             model=model,
+            lang=lang,
+            provider_is_local=is_local,
         )
+        lang = pipeline._lang
+        result.lang = lang
 
         # Re-attach a minimal sync progress callback so phase completions are
         # logged. Mirrors the sync→async bridge in run_pipeline_analysis.
@@ -886,8 +1031,43 @@ async def resume_pipeline_analysis(
         # Run remaining phases in thread pool (pipeline.run() is synchronous)
         loop = asyncio.get_running_loop()
         final_state = await loop.run_in_executor(None, pipeline.run)
+        # The live runner only announces these two pauses; do the same.  Each
+        # check fires at most once per call (only after its own phase), so the
+        # loop ends after a few iterations.
+        _announced = {
+            PauseReason.CRITICAL_GAP.value: (Phase.RISK_ASSESSMENT, "critical_gaps_pause"),
+            PauseReason.EVIDENCE_CONFLICT.value: (Phase.VERIFICATION, "evidence_conflict_pause"),
+        }
+        for _ in range(len(PHASE_ORDER)):
+            if final_state.status != PhaseStatus.PAUSED.value:
+                break
+            announce = _announced.get(final_state.pause_reason or "")
+            if announce is None:
+                break
+            await _send_progress(
+                send_message_fn, announce[0], "done", _t(lang, announce[1]), lang=lang
+            )
+            final_state = await loop.run_in_executor(None, pipeline.run)
 
-        result.success = final_state.status == PhaseStatus.COMPLETED.value
+        # A step-by-step run pauses after each phase by design: success, with
+        # the paused state in ``result.state`` (status / pause_reason).
+        step_pause = (
+            final_state.status == PhaseStatus.PAUSED.value
+            and final_state.pause_reason == PauseReason.STEP_MODE_COMPLETE.value
+        )
+        result.success = final_state.status == PhaseStatus.COMPLETED.value or step_pause
+        if final_state.status == PhaseStatus.PAUSED.value and not step_pause:
+            # Used to surface as "Resume failed: Unknown error".
+            reason = final_state.pause_reason or ""
+            reason_text = {
+                PauseReason.LLM_BUDGET_EXCEEDED.value: _t(lang, "budget_exhausted"),
+                PauseReason.ALL_EVIDENCE_MISSING.value: _t(lang, "all_evidence_missing_pause"),
+                PauseReason.CRITICAL_GAP.value: _t(lang, "critical_gaps_pause"),
+                PauseReason.EVIDENCE_CONFLICT.value: _t(lang, "evidence_conflict_pause"),
+            }.get(reason, reason)
+            result.error = _t(lang, "resume_paused", reason=reason_text)
+        elif final_state.status == PhaseStatus.FAILED.value:
+            result.error = final_state.error or None
         result.run_id = final_state.run_id
         result.state = final_state
         result.table = pipeline.table
@@ -900,9 +1080,7 @@ async def resume_pipeline_analysis(
         # Summary data — same shape as run_pipeline_analysis
         try:
             summary = pipeline.get_comparison_table_summary()
-            result.verdict_distribution = summary.get("verdict_distribution", {})
-            result.risk_distribution = summary.get("risk_distribution", {})
-            result.flagged_for_ra = summary.get("flagged_for_ra", 0)
+            result.apply_table_summary(summary)
             result.llm_budget_used = final_state.get_budget().to_dict()
         except Exception as _summary_exc:
             logger.warning(f"Could not build resume summary: {_summary_exc}")

@@ -91,6 +91,352 @@ def _safe_str(value, max_len: int = 0) -> str:
     return result
 
 
+# ============================================================
+# Verdict display helpers (the five verdicts of risk_matrix.Verdict)
+# ============================================================
+# Assessed:      full_compliance / partial_compliance / non_compliance
+# Cannot judge:  insufficient_data / not_applicable  — neither a pass nor a
+#                finding; excluded from the compliance rate and finding counts.
+# These are PIPELINE verdicts.  The cross-reference mapping statuses
+# ("na" / "not_applicable" in crossref_export.py) are a different thing and
+# are not handled here.
+
+# Neutral fill for "cannot judge" rows — distinct from compliant (F2F2F2).
+_UNASSESSED_FILL_HEX = "E2E8F0"
+
+_DASH = "—"
+
+_DEBATE_GATE_TEXT: dict[str, dict[str, str]] = {
+    "zh": {
+        "debate_failed": "未回寫：交叉詰問未完成（模型錯誤），維持規則引擎判定",
+        "passed": "已回寫（通過守門規則）",
+        "not_agreed": "未回寫：最後一輪雙方未達成一致",
+        "same_as_rule": "無變更：與規則引擎判定相同",
+        "rule_verdict_locked": "未回寫：「無法判定」類判定不由交叉詰問變更",
+        "invalid_target": "未回寫：提議的判定不是有效的目標",
+        "covered_by_unverified": "未回寫：所引用的涵蓋文件 {docs} 未在本文件中被引用",
+        "writeback_disabled": "未回寫：回寫功能已停用，已標記待 RA 審查",
+    },
+    "en": {
+        "debate_failed": "not applied: the debate did not complete (model error); the rule-engine verdict stands",
+        "passed": "applied (guard rules passed)",
+        "not_agreed": "not applied: the two sides did not agree in the final round",
+        "same_as_rule": "no change: same as the rule-engine verdict",
+        "rule_verdict_locked": "not applied: a 'cannot judge' verdict is never changed by the debate",
+        "invalid_target": "not applied: the proposed verdict is not a valid target",
+        "covered_by_unverified": "not applied: the cited covering document {docs} is not referenced in this document",
+        "writeback_disabled": "not applied: write-back is disabled, flagged for RA review",
+    },
+    "ja": {
+        "debate_failed": "未反映：相互尋問が完了しませんでした（モデルエラー）。ルールエンジン判定を維持",
+        "passed": "反映済み（ガード規則を通過）",
+        "not_agreed": "未反映：最終ラウンドで双方が合意していません",
+        "same_as_rule": "変更なし：ルールエンジン判定と同じ",
+        "rule_verdict_locked": "未反映：「判定不能」の判定は相互尋問で変更されません",
+        "invalid_target": "未反映：提案された判定は有効な変更先ではありません",
+        "covered_by_unverified": "未反映：引用された関連文書 {docs} はこの文書内で参照されていません",
+        "writeback_disabled": "未反映：書き戻しが無効のため、RA レビュー対象としてフラグ付け",
+    },
+}
+
+_REMARK_TEXT: dict[str, dict[str, str]] = {
+    "zh": {
+        "basis": "判定依據", "rule": "規則引擎判定", "content": "文件內容狀態",
+        "exclusion": "排除聲明", "verified": "已於內文核對", "unverified": "未能於內文核對",
+        "debate": "交叉詰問", "analyzer": "分析者", "verifier": "驗證者",
+        "agreed": "雙方同意", "not_agreed": "雙方未同意", "none": "未提議",
+        "gate": "守門結果", "sep": "；",
+        "ra_override": "由審查人員設定（RA 覆寫）", "reverted": "曾回寫，之後已還原（恢復原始判定）",
+    },
+    "en": {
+        "basis": "Verdict basis", "rule": "Rule-engine verdict", "content": "Document content",
+        "exclusion": "Exclusion statement", "verified": "verified in the text", "unverified": "not found in the text",
+        "debate": "Cross-examination", "analyzer": "Analyzer", "verifier": "Verifier",
+        "agreed": "both sides agreed", "not_agreed": "the sides did not agree", "none": "no proposal",
+        "gate": "guard result", "sep": "; ",
+        "ra_override": "Set by the reviewer (RA override)", "reverted": "written back, then reverted (restore original)",
+    },
+    "ja": {
+        "basis": "判定根拠", "rule": "ルールエンジン判定", "content": "文書内容の状態",
+        "exclusion": "除外記述", "verified": "本文で確認済み", "unverified": "本文で確認できず",
+        "debate": "相互尋問", "analyzer": "分析者", "verifier": "検証者",
+        "agreed": "双方合意", "not_agreed": "双方不一致", "none": "提案なし",
+        "gate": "ゲート結果", "sep": "；",
+        "ra_override": "レビュー担当者が設定（RA オーバーライド）", "reverted": "反映後に取り消し（元の判定に復元）",
+    },
+}
+
+_TALLY_TEXT: dict[str, dict[str, str]] = {
+    "zh": {
+        "rate": "合規率（僅計已判定項目）：{rate}（已判定 {assessed} 項中 {full} 項完全符合）",
+        "findings": "發現事項（部分符合＋未符合）：{findings} 項",
+        "unassessed": "無法判定：{n} 項（資料不足 {insufficient}、不適用 {na}），不計入合規率與發現事項",
+        "pending": "尚無判定：{n} 項",
+        "other": "無法辨識的判定值：{n} 項",
+        "rate_label": "合規率（僅計已判定項目）",
+        "unassessed_label": "無法判定項目數",
+        "findings_label": "發現事項數",
+    },
+    "en": {
+        "rate": "Compliance rate (assessed items only): {rate} ({full} of {assessed} assessed items fully compliant)",
+        "findings": "Findings (partial + non-compliance): {findings}",
+        "unassessed": "Could not be judged: {n} ({insufficient} insufficient data, {na} not applicable) — excluded from the rate and the findings",
+        "pending": "No verdict yet: {n}",
+        "other": "Unrecognised verdict values: {n}",
+        "rate_label": "Compliance rate (assessed only)",
+        "unassessed_label": "Items not judged",
+        "findings_label": "Findings",
+    },
+    "ja": {
+        "rate": "適合率（判定済み項目のみ）：{rate}（判定済み {assessed} 件中 {full} 件が完全準拠）",
+        "findings": "指摘事項（部分準拠＋不適合）：{findings} 件",
+        "unassessed": "判定不能：{n} 件（データ不足 {insufficient}、適用外 {na}）— 適合率と指摘事項から除外",
+        "pending": "未判定：{n} 件",
+        "other": "認識できない判定値：{n} 件",
+        "rate_label": "適合率（判定済みのみ）",
+        "unassessed_label": "判定不能の件数",
+        "findings_label": "指摘事項数",
+    },
+}
+
+
+def _label_key_for(lk: str) -> str:
+    return "label_en" if lk == "en" else "label_ja" if lk == "ja" else "label_zh"
+
+
+def _clause_sort_key(clause_id) -> tuple:
+    """Numeric clause order ("4.2.10" after "4.2.9"); falls back to text order."""
+    try:
+        from src.analysis.clause_numbering import clause_sort_key
+        return (0, clause_sort_key(str(clause_id or "")), str(clause_id or ""))
+    except Exception:
+        return (1, (), str(clause_id or ""))
+
+
+def format_verdict_cell(row_or_verdict, lang: str = "zh-TW", with_icon: bool = True) -> str:
+    """Display text for a verdict: "✅ 完全符合", "⬜ Insufficient Data", …
+
+    Accepts a flat row (uses ``row["verdict"]``) or the verdict string.
+    No verdict → "—"; an unknown value is returned as the raw string.
+    """
+    verdict = row_or_verdict.get("verdict") if isinstance(row_or_verdict, dict) else row_or_verdict
+    if verdict is None or verdict == "":
+        return _DASH
+    from src.analysis.risk_matrix import VERDICT_DISPLAY
+    disp = VERDICT_DISPLAY.get(str(verdict))
+    if not disp:
+        return _s(str(verdict))
+    label = disp.get(_label_key_for(_lang_key(lang))) or disp.get("label_en") or str(verdict)
+    return f"{disp.get('icon', '')} {label}".strip() if with_icon else label
+
+
+def format_risk_cell(row_or_risk, lang: str = "zh-TW", with_icon: bool = True) -> str:
+    """Display text for a risk level.  ``None`` (no risk: not judged, or a
+    "cannot judge" verdict) → "—"; an unknown value → the raw string."""
+    risk = row_or_risk.get("risk_level") if isinstance(row_or_risk, dict) else row_or_risk
+    if risk is None or risk == "":
+        return _DASH
+    from src.analysis.risk_matrix import RISK_LEVEL_DISPLAY
+    disp = RISK_LEVEL_DISPLAY.get(str(risk))
+    if not disp:
+        return _s(str(risk))
+    label = disp.get(_label_key_for(_lang_key(lang))) or disp.get("label_en") or str(risk)
+    return f"{disp.get('icon', '')} {label}".strip() if with_icon else label
+
+
+def _basis_text(basis, lk: str) -> str:
+    from src.analysis.risk_matrix import VERDICT_BASIS_DISPLAY
+    disp = VERDICT_BASIS_DISPLAY.get(str(basis))
+    if not disp:
+        return _s(str(basis))
+    return disp.get(_label_key_for(lk)) or disp.get("label_en") or str(basis)
+
+
+def format_verdict_remark(row: dict, lang: str = "zh-TW") -> str:
+    """Remarks text explaining a row's verdict (empty when there is nothing to add).
+
+    Covers: the verdict basis when it is not plain evidence counting, the
+    rule-engine verdict when the final verdict differs from it, the document
+    content status, a "not applicable" exclusion statement (and whether the
+    quote was verified in the document text) and the cross-examination
+    verdict proposal with the write-back guard result.
+    """
+    if not isinstance(row, dict):
+        return ""
+    lk = _lang_key(lang)
+    tx = _REMARK_TEXT[lk]
+    parts: list[str] = []
+
+    basis = row.get("verdict_basis")
+    override = row.get("ra_override")
+    if override:
+        # An RA override does not change verdict_basis: the reviewer explains
+        # the current verdict, not the rule basis.
+        reason = _s(str(override.get("reason") or "")) if isinstance(override, dict) else ""
+        parts.append(f"{tx['basis']}: {tx['ra_override']}" + (f" — {reason}" if reason else ""))
+    elif basis and basis != "rule_engine":
+        parts.append(f"{tx['basis']}: {_basis_text(basis, lk)}")
+
+    rule_v = row.get("rule_verdict")
+    if rule_v and row.get("verdict") and rule_v != row.get("verdict"):
+        parts.append(f"{tx['rule']}: {format_verdict_cell(rule_v, lang)}")
+
+    content = row.get("doc_content_status")
+    if content and content != basis:
+        parts.append(f"{tx['content']}: {_basis_text(content, lk)}")
+
+    ap = row.get("applicability")
+    if isinstance(ap, dict) and ap.get("applicable") is False and (ap.get("quote") or ap.get("reason")):
+        txt = _s(ap.get("quote") or ap.get("reason") or "")
+        if len(txt) > 200:
+            txt = txt[:200] + "…"
+        state = tx["verified"] if ap.get("verified") else tx["unverified"]
+        parts.append(f"{tx['exclusion']}: 「{txt}」({state})")
+
+    dv = row.get("debate_verdict")
+    if isinstance(dv, dict) and dv:
+        def _side(v):
+            return format_verdict_cell(v, lang) if v else tx["none"]
+        seg = f"{tx['debate']}: {tx['analyzer']} {_side(dv.get('analyzer'))} / {tx['verifier']} {_side(dv.get('verifier'))}"
+        seg += f", {tx['agreed'] if dv.get('agreed') else tx['not_agreed']}"
+        gate = dv.get("gate")
+        if dv.get("reverted") is True:
+            # Written back, later undone through "restore original".
+            seg += f" — {tx['reverted']}"
+        elif gate:
+            docs = dv.get("unverified_documents") or []
+            docs_txt = ", ".join(str(d) for d in docs) if isinstance(docs, (list, tuple)) and docs else _DASH
+            gate_txt = _DEBATE_GATE_TEXT[lk].get(str(gate))
+            gate_txt = gate_txt.format(docs=docs_txt) if gate_txt else f"{tx['gate']}: {gate}"
+            seg += f" — {gate_txt}"
+        err = dv.get("error") or dv.get("apply_error")
+        if err:
+            seg += f" ({_s(str(err))[:200]})"
+        parts.append(seg)
+
+    return _s(tx["sep"].join(parts))
+
+
+def summarize_verdict_tally(summary: dict | None = None, flat_rows: list | None = None,
+                            lang: str = "zh-TW") -> dict:
+    """Count verdicts and compute the compliance rate over ASSESSED rows only.
+
+    Counts come from ``flat_rows`` when given (every row counted once),
+    otherwise from ``summary["verdict_distribution"]``.  Rows without a
+    verdict are "pending"; values outside the five verdicts are "other".
+
+    Returns a dict with the counts, ``rate`` (float 0–1 or None when no row
+    was assessed), ``rate_text`` and ``lines`` (localised sentences for the
+    report's summary section).
+    """
+    from src.analysis.risk_matrix import Verdict
+    lk = _lang_key(lang)
+    summary = summary or {}
+    dist: dict[str, int] = {}
+    if flat_rows is not None:
+        total = len(flat_rows)
+        for r in flat_rows:
+            v = r.get("verdict") if isinstance(r, dict) else None
+            if v:
+                dist[str(v)] = dist.get(str(v), 0) + 1
+    else:
+        for k, n in (summary.get("verdict_distribution") or {}).items():
+            try:
+                dist[str(k)] = max(0, int(n or 0))
+            except (TypeError, ValueError):
+                continue
+        total = 0
+    try:
+        total = max(int(summary.get("total_rows") or 0), total)
+    except (TypeError, ValueError):
+        pass
+
+    full = dist.get(Verdict.FULL_COMPLIANCE, 0)
+    partial = dist.get(Verdict.PARTIAL_COMPLIANCE, 0)
+    non = dist.get(Verdict.NON_COMPLIANCE, 0)
+    insufficient = dist.get(Verdict.INSUFFICIENT_DATA, 0)
+    not_applicable = dist.get(Verdict.NOT_APPLICABLE, 0)
+    other = sum(n for k, n in dist.items() if k not in Verdict.ALL)
+    assessed = full + partial + non
+    unassessed = insufficient + not_applicable
+    judged = assessed + unassessed + other
+    total = max(total, judged)
+    rate = (full / assessed) if assessed else None
+    rate_text = f"{round(rate * 100, 1)}%" if rate is not None else _DASH
+
+    tx = _TALLY_TEXT[lk]
+    lines = [
+        tx["rate"].format(rate=rate_text, full=full, assessed=assessed),
+        tx["findings"].format(findings=partial + non),
+    ]
+    if unassessed:
+        lines.append(tx["unassessed"].format(n=unassessed, insufficient=insufficient, na=not_applicable))
+    if other:
+        lines.append(tx["other"].format(n=other))
+    if total - judged > 0:
+        lines.append(tx["pending"].format(n=total - judged))
+
+    return {
+        "full_compliance": full,
+        "partial_compliance": partial,
+        "non_compliance": non,
+        "insufficient_data": insufficient,
+        "not_applicable": not_applicable,
+        "other": other,
+        "assessed": assessed,
+        "unassessed": unassessed,
+        "pending": total - judged,
+        "findings": partial + non,
+        "total": total,
+        "rate": rate,
+        "rate_text": rate_text,
+        "lines": lines,
+        "distribution": dist,
+    }
+
+
+def _ordered_verdict_distribution(dist: dict) -> list[tuple[str, int]]:
+    """Verdict distribution in Verdict.ALL order, unknown values last."""
+    from src.analysis.risk_matrix import Verdict
+    dist = dist or {}
+    out = [(v, dist[v]) for v in Verdict.ALL if v in dist]
+    out += [(k, n) for k, n in dist.items() if k not in Verdict.ALL]
+    return out
+
+
+def _is_unassessed(verdict) -> bool:
+    from src.analysis.risk_matrix import Verdict
+    return verdict in Verdict.UNASSESSED
+
+
+def _checklist_key(clause_id, row: dict | None = None, record: dict | None = None) -> str:
+    """Key of a STORED clause id in today's ISO_13485_CHECKLIST.
+
+    Stored history keeps its original ids; rows/records written before the
+    2026-12 renumbering (``checklist_numbering`` None/absent) use legacy ids.
+    Use this for checklist LOOKUPS only — always display the stored id/title.
+    """
+    if isinstance(row, dict) and "checklist_numbering" in row:
+        numbering = row.get("checklist_numbering")
+    elif isinstance(record, dict):
+        numbering = record.get("checklist_numbering")
+    else:
+        numbering = None
+    try:
+        from src.analysis.clause_numbering import checklist_key_for
+        return checklist_key_for(clause_id, numbering)
+    except Exception:
+        return str(clause_id or "").strip()
+
+
+def _checklist_size() -> int | None:
+    try:
+        from src.analysis.compliance_rules import ISO_13485_CHECKLIST
+        return len(ISO_13485_CHECKLIST)
+    except Exception:
+        return None
+
+
 def _build_env_table_rows(run_meta: dict, lk: str) -> list[tuple[str, str]]:
     """Build (label, value) pairs for the Execution Environment table."""
     _lb = {
@@ -243,14 +589,17 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "how_it_works_heading": "作用原理 / How Cross-Examination Works",
         "how_it_works_body": (
             "Phase 5 交叉詰問採用辯論式 AI 稽核架構：\n\n"
-            "1. 依 ISO 13485 稽核清單（71 條款）抽取當次問題（以日期為 seed 輪替，各條款至少 7 個版本）\n"
+            "1. 依 ISO 13485 稽核清單（{n_clauses} 條款）抽取當次問題（以日期為 seed 輪替，各條款至少 7 個版本）\n"
             "2. Analyzer（辯護方）分析各 QMS 文件，輸出：立場、信心度、關鍵證據\n"
             "3. Verifier（質疑方）逐條質疑 Analyzer 論點，挑戰未引用的法規要求或證據漏洞\n"
             "4. 雙方進行最多 3 輪辯論，達成 agree / partial / disagree 結論\n"
             "5. QA Auditor（審查者）對整場辯論獨立評分（0–100）\n"
-            "6. 最終判定（verdict）依辯論結論與 gap_severity 由風險矩陣自動計算\n\n"
-            "縮寫對照：verdict — compliant / improvement_plan / deadline_correction / immediate_correction\n"
-            "         gap_severity — none / minor / major / critical\n"
+            "6. 判定（verdict）由規則引擎依找到的證據要素計數決定；辯論結果僅為提議，"
+            "只有雙方一致且通過守門規則時才會改變判定，「無法判定」類判定不會被改變\n\n"
+            "縮寫對照：verdict — full_compliance 完全符合 / partial_compliance 部分符合 / non_compliance 未符合 / "
+            "insufficient_data 資料不足 / not_applicable 不適用（後兩者為無法判定，不計入合規率與發現事項）\n"
+            "         risk_level — compliant / suggested_improvement / improvement_plan / deadline_correction / immediate_correction\n"
+            "         gap_severity — none / outdated / inadequate / incomplete / missing\n"
             "         flagged_for_ra — 需 RA 法規事務人員進一步審查"
         ),
         "audit_question": "稽核問題",
@@ -307,7 +656,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "deep_analyzer_label": "🔍 分析者",
         "deep_verifier_label": "⚖️ 驗證者",
         "deep_s6": "第六章 合規性分析結果表",
-        "deep_s6_headers": ["條款", "文件", "稽核影響", "判定", "風險", "差距", "RA 標記", "Pipeline 狀態"],
+        "deep_s6_headers": ["條款", "文件", "稽核影響", "判定", "風險", "差距", "RA 標記", "Pipeline 狀態", "備註"],
         "deep_s7": "第七章 交叉詰問品質分析",
         "deep_s7_findings": "發現事項",
         "deep_s7_recs": "建議",
@@ -329,7 +678,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "xl_flagged_ra": "需 RA 審查",
         "xl_verdict_prefix": "判定 - ",
         "xl_risk_prefix": "風險 - ",
-        "xl_comp_headers": ["條款 ID","條款名稱","文件 ID","文件標題","稽核影響","稽核問題","判定","風險等級","差距嚴重度","證據 (找到/總計)","RA 標記","RA 覆寫","RA 備註","改善建議 (LLM P4)","法規引用 (LLM P4)","分析者立場 (LLM P5)","驗證者評語 (LLM P5)","Pipeline 狀態"],
+        "xl_comp_headers": ["條款 ID","條款名稱","文件 ID","文件標題","稽核影響","稽核問題","判定","風險等級","差距嚴重度","證據 (找到/總計)","RA 標記","RA 覆寫","RA 備註","改善建議 (LLM P4)","法規引用 (LLM P4)","分析者立場 (LLM P5)","驗證者評語 (LLM P5)","Pipeline 狀態","備註"],
         "deep_s0": "第零章 Pipeline 執行進度總覽",
         "deep_s0_phase_col_phase": "階段",
         "deep_s0_phase_col_name_zh": "名稱（中文）",
@@ -393,14 +742,17 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "how_it_works_heading": "How Cross-Examination Works",
         "how_it_works_body": (
             "Phase 5 cross-examination uses a debate-based AI audit architecture:\n\n"
-            "1. Questions are drawn from the ISO 13485 audit checklist (71 clauses) with date-seeded rotation — at least 7 versions per clause\n"
+            "1. Questions are drawn from the ISO 13485 audit checklist ({n_clauses} clauses) with date-seeded rotation — at least 7 versions per clause\n"
             "2. Analyzer (defender) analyzes each QMS document and outputs: position, confidence, key evidence\n"
             "3. Verifier (challenger) challenges the Analyzer's arguments clause by clause, targeting uncited regulatory requirements or evidence gaps\n"
             "4. Up to 3 debate rounds, reaching agree / partial / disagree conclusion\n"
             "5. QA Auditor independently scores the entire debate (0–100)\n"
-            "6. Final verdict is auto-calculated from debate conclusion and gap_severity via the risk matrix\n\n"
-            "Abbreviations: verdict — compliant / improvement_plan / deadline_correction / immediate_correction\n"
-            "               gap_severity — none / minor / major / critical\n"
+            "6. The verdict is set by the rule engine from the evidence elements found; the debate result is only a proposal "
+            "and changes the verdict only when both sides agree and the guard rules pass — a 'cannot judge' verdict is never changed\n\n"
+            "Abbreviations: verdict — full_compliance / partial_compliance / non_compliance / insufficient_data / not_applicable "
+            "(the last two mean 'cannot judge' and are excluded from the compliance rate and the findings)\n"
+            "               risk_level — compliant / suggested_improvement / improvement_plan / deadline_correction / immediate_correction\n"
+            "               gap_severity — none / outdated / inadequate / incomplete / missing\n"
             "               flagged_for_ra — requires further review by RA regulatory affairs personnel"
         ),
         "audit_question": "Audit Question",
@@ -457,7 +809,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "deep_analyzer_label": "🔍 Analyzer",
         "deep_verifier_label": "⚖️ Verifier",
         "deep_s6": "Chapter 6: Compliance Analysis Results",
-        "deep_s6_headers": ["Clause", "Document", "Audit Impact", "Verdict", "Risk", "Gap", "RA Flag", "Pipeline Status"],
+        "deep_s6_headers": ["Clause", "Document", "Audit Impact", "Verdict", "Risk", "Gap", "RA Flag", "Pipeline Status", "Remarks"],
         "deep_s7": "Chapter 7: Cross-Examination Quality Analysis",
         "deep_s7_findings": "Findings",
         "deep_s7_recs": "Recommendations",
@@ -479,7 +831,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "xl_flagged_ra": "Flagged for RA",
         "xl_verdict_prefix": "Verdict - ",
         "xl_risk_prefix": "Risk - ",
-        "xl_comp_headers": ["Clause ID","Clause Title","Doc ID","Doc Title","Audit Impact","Audit Question","Verdict","Risk Level","Gap Severity","Evidence (Found/Total)","RA Flag","RA Override","RA Notes","Improvement Suggestion (P4)","Regulation Cite (P4)","Analyzer Position (P5)","Verifier Assessment (P5)","Pipeline Status"],
+        "xl_comp_headers": ["Clause ID","Clause Title","Doc ID","Doc Title","Audit Impact","Audit Question","Verdict","Risk Level","Gap Severity","Evidence (Found/Total)","RA Flag","RA Override","RA Notes","Improvement Suggestion (P4)","Regulation Cite (P4)","Analyzer Position (P5)","Verifier Assessment (P5)","Pipeline Status","Remarks"],
         "deep_s0": "Chapter 0: Pipeline Execution Progress",
         "deep_s0_phase_col_phase": "Phase",
         "deep_s0_phase_col_name_zh": "Name (ZH)",
@@ -543,14 +895,17 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "how_it_works_heading": "相互尋問の仕組み / How Cross-Examination Works",
         "how_it_works_body": (
             "フェーズ5の相互尋問は、ディベート型AI監査アーキテクチャを使用します：\n\n"
-            "1. ISO 13485監査チェックリスト（71条項）から日付シードによる輪替での質問抽出 — 各条項最低7バージョン\n"
+            "1. ISO 13485監査チェックリスト（{n_clauses}条項）から日付シードによる輪替での質問抽出 — 各条項最低7バージョン\n"
             "2. 分析者（弁護側）が各QMS文書を分析し出力：立場、信頼度、主要証拠\n"
             "3. 検証者（質疑側）が分析者の論点を条項ごとに質疑し、未引用の規制要件または証拠の欠落を指摘\n"
             "4. 最大3ラウンドのディベートを経てagree / partial / disagreeの結論に達する\n"
             "5. QA監査員が議論全体を独立採点（0〜100）\n"
-            "6. 最終判定はリスクマトリクスにより議論結論とgap_severityから自動算出\n\n"
-            "略語：verdict — compliant / improvement_plan / deadline_correction / immediate_correction\n"
-            "      gap_severity — none / minor / major / critical\n"
+            "6. 判定はルールエンジンが確認された証拠要素の件数から決定します。ディベート結果は提案にすぎず、"
+            "双方が合意しガード規則を通過した場合のみ判定を変更します（「判定不能」の判定は変更されません）\n\n"
+            "略語：verdict — full_compliance / partial_compliance / non_compliance / insufficient_data / not_applicable"
+            "（後の2つは判定不能で、適合率と指摘事項から除外）\n"
+            "      risk_level — compliant / suggested_improvement / improvement_plan / deadline_correction / immediate_correction\n"
+            "      gap_severity — none / outdated / inadequate / incomplete / missing\n"
             "      flagged_for_ra — RA規制担当者による追加審査が必要"
         ),
         "audit_question": "監査質問",
@@ -607,7 +962,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "deep_analyzer_label": "🔍 分析者",
         "deep_verifier_label": "⚖️ 検証者",
         "deep_s6": "第6章 コンプライアンス分析結果表",
-        "deep_s6_headers": ["条項", "文書", "監査影響", "判定", "リスク", "ギャップ", "RAフラグ", "パイプライン状態"],
+        "deep_s6_headers": ["条項", "文書", "監査影響", "判定", "リスク", "ギャップ", "RAフラグ", "パイプライン状態", "備考"],
         "deep_s7": "第7章 相互尋問品質分析",
         "deep_s7_findings": "発見事項",
         "deep_s7_recs": "推奨事項",
@@ -629,7 +984,7 @@ _EXPORT_HEADERS: dict[str, dict[str, str]] = {
         "xl_flagged_ra": "RA要確認",
         "xl_verdict_prefix": "判定 - ",
         "xl_risk_prefix": "リスク - ",
-        "xl_comp_headers": ["条項ID","条項名","文書ID","文書タイトル","監査影響","監査質問","判定","リスクレベル","ギャップ重大度","証拠（確認/合計）","RAフラグ","RAオーバーライド","RAメモ","改善提案 (P4)","規制引用 (P4)","分析者立場 (P5)","検証者評価 (P5)","パイプライン状態"],
+        "xl_comp_headers": ["条項ID","条項名","文書ID","文書タイトル","監査影響","監査質問","判定","リスクレベル","ギャップ重大度","証拠（確認/合計）","RAフラグ","RAオーバーライド","RAメモ","改善提案 (P4)","規制引用 (P4)","分析者立場 (P5)","検証者評価 (P5)","パイプライン状態","備考"],
         "deep_s0": "フェーズ0：パイプライン実行進捗",
         "deep_s0_phase_col_phase": "フェーズ",
         "deep_s0_phase_col_name_zh": "名前（中国語）",
@@ -1079,7 +1434,8 @@ def export_crossexam_record_word(record_dict: dict, lang: str = "zh-TW") -> Path
     _add_ai_roles_legend(doc, lang)
 
     doc.add_heading(h["how_it_works_heading"], level=2)
-    doc.add_paragraph(h["how_it_works_body"])
+    _n_cl = _checklist_size()
+    doc.add_paragraph(h["how_it_works_body"].replace("{n_clauses}", str(_n_cl) if _n_cl else _DASH))
 
     # Summary
     doc.add_heading(h["summary"], level=2)
@@ -1118,7 +1474,12 @@ def export_crossexam_record_word(record_dict: dict, lang: str = "zh-TW") -> Path
         }
         doc.add_paragraph(_cxq_intro.get(lk, _cxq_intro["en"]))
         # Get all clause IDs from this run
-        _all_clause_ids = list({c.get("clause_id", "") for c in record_dict.get("clauses", []) if c.get("clause_id")})
+        # Checklist keys (stored legacy ids are translated for the lookup only)
+        _all_clause_ids = sorted(
+            {_checklist_key(c.get("clause_id"), c, record_dict)
+             for c in record_dict.get("clauses", []) if c.get("clause_id")},
+            key=_clause_sort_key,
+        )
         # Build per-regulation country-specific questions
         _by_reg: dict[str, list] = {}
         for _cid in _all_clause_ids:
@@ -1161,13 +1522,16 @@ def export_crossexam_record_word(record_dict: dict, lang: str = "zh-TW") -> Path
         )
         doc.add_paragraph(
             f"{h['doc']}: {_s(clause.get('doc_id', ''))} {_s(clause.get('doc_title', ''))}\n"
-            f"{h['verdict']}: {_s(clause.get('verdict', ''))}  |  {h['gap']}: {_s(clause.get('gap_severity', ''))}\n"
+            f"{h['verdict']}: {format_verdict_cell(clause.get('verdict'), lang)}  |  {h['gap']}: {_s(clause.get('gap_severity') or _DASH)}\n"
             f"{h['agreed']}: {h['agreed_yes'] if clause.get('agreed') else h['agreed_no']}  |  "
             f"{h['flagged_ra']}: {h['ra_flag_yes'] if clause.get('flagged_for_ra') else h['ra_flag_no']}"
         )
+        _remark = format_verdict_remark(clause, lang)
+        if _remark:
+            doc.add_paragraph(_remark)
 
         # Audit question source label (A/B hybrid)
-        _cl_def = _ISO_CL.get(cid, {})
+        _cl_def = _ISO_CL.get(_checklist_key(cid, clause, record_dict), {})
         _q_source = clause.get("question_source", "")
         if _q_source == "B":
             doc.add_paragraph(h["source_b_label"], style="Quote")
@@ -1299,19 +1663,19 @@ def export_crossexam_record_excel(record_dict: dict, lang: str = "zh-TW") -> Pat
             "條款 ID", "條款名稱", "文件 ID", "判定", "差距", "同意", "RA 標記",
             "問題來源(A/B)", "輪次數", "R1 分析者立場", "R1 分析者信心",
             "R1 實際看到(證據)", "R1 驗證者評估", "R1 Agreement",
-            "R1 期望看到(證據)", "QA 分數", "問題品質", "回答準確", "幻覺偵測",
+            "R1 期望看到(證據)", "QA 分數", "問題品質", "回答準確", "幻覺偵測", "備註",
         ],
         "en": [
             "Clause ID", "Clause Name", "Doc ID", "Verdict", "Gap", "Agreed", "RA Flag",
             "Question Source(A/B)", "Rounds", "R1 Analyzer Position", "R1 Analyzer Confidence",
             "R1 Actual Evidence", "R1 Verifier Assessment", "R1 Agreement",
-            "R1 Expected Evidence", "QA Score", "Question Quality", "Answer Accuracy", "Hallucination",
+            "R1 Expected Evidence", "QA Score", "Question Quality", "Answer Accuracy", "Hallucination", "Remarks",
         ],
         "ja": [
             "条項ID", "条項名", "文書ID", "判定", "ギャップ", "同意", "RAフラグ",
             "質問ソース(A/B)", "ラウンド数", "R1 分析者立場", "R1 分析者信頼度",
             "R1 実際の証拠", "R1 検証者評価", "R1 Agreement",
-            "R1 期待される証拠", "QAスコア", "質問品質", "回答精度", "ハルシネーション",
+            "R1 期待される証拠", "QAスコア", "質問品質", "回答精度", "ハルシネーション", "備考",
         ],
     }
     _sheet2_title: dict[str, str] = {
@@ -1329,8 +1693,8 @@ def export_crossexam_record_excel(record_dict: dict, lang: str = "zh-TW") -> Pat
         ws_detail.cell(row=ri, column=1, value=_s(clause.get("clause_id", "")))
         ws_detail.cell(row=ri, column=2, value=_s(clause.get("clause_title", "")))
         ws_detail.cell(row=ri, column=3, value=_s(clause.get("doc_id", "")))
-        ws_detail.cell(row=ri, column=4, value=_s(clause.get("verdict", "")))
-        ws_detail.cell(row=ri, column=5, value=_s(clause.get("gap_severity", "")))
+        ws_detail.cell(row=ri, column=4, value=format_verdict_cell(clause.get("verdict"), lang))
+        ws_detail.cell(row=ri, column=5, value=_s(clause.get("gap_severity") or ""))
         ws_detail.cell(row=ri, column=6, value="Y" if clause.get("agreed") else "N")
         ws_detail.cell(
             row=ri, column=7, value="Y" if clause.get("flagged_for_ra") else ""
@@ -1389,6 +1753,7 @@ def export_crossexam_record_excel(record_dict: dict, lang: str = "zh-TW") -> Pat
             if qa and qa.get("hallucination_detected")
             else ("No" if qa else ""),
         )
+        ws_detail.cell(row=ri, column=20, value=format_verdict_remark(clause, lang))
 
     # Auto-width
     for col in ws_detail.columns:
@@ -1411,9 +1776,13 @@ def export_crossexam_record_excel(record_dict: dict, lang: str = "zh-TW") -> Pat
                 c = ws_cxq.cell(row=1, column=ci, value=hdr)
                 c.fill = header_fill
                 c.font = header_font
-            _all_cids = list({cl.get("clause_id", "") for cl in record_dict.get("clauses", []) if cl.get("clause_id")})
+            # Checklist keys (stored legacy ids translated for the lookup only)
+            _all_cids = {
+                _checklist_key(cl.get("clause_id"), cl, record_dict)
+                for cl in record_dict.get("clauses", []) if cl.get("clause_id")
+            }
             _ri = 2
-            for _cid in sorted(_all_cids):
+            for _cid in sorted(_all_cids, key=_clause_sort_key):
                 try:
                     _qs = _excxq(doc_id="", doc_title="", baseline_clause=_cid, selected_regulations=_ex_sel_regs)
                 except Exception:
@@ -1649,13 +2018,16 @@ def export_deep_report_word(
                 doc.add_paragraph(f"  {_s(k)}: {_s(v)}")
 
     # ── Section 0.5: Risk Priority Summary Table ──
-    _risk_rows = [r for r in flat_rows if r.get("risk_level", "") in ("immediate_correction", "deadline_correction")
-                  or r.get("verdict", "") in ("non_compliance", "partial_compliance")]
+    # Findings only: "cannot judge" verdicts (insufficient_data / not_applicable) are never findings.
+    _risk_rows = [r for r in flat_rows if r.get("risk_level") in ("immediate_correction", "deadline_correction")
+                  or r.get("verdict") in ("non_compliance", "partial_compliance")]
     if _risk_rows:
         doc.add_heading(dh["deep_s05_heading"], level=2)
         doc.add_paragraph(dh["deep_s05_body"].format(n=len(_risk_rows)))
-        _risk_sort_order = {"immediate_correction": 0, "deadline_correction": 1, "improvement_plan": 2, "compliant": 9}
-        _risk_rows_sorted = sorted(_risk_rows, key=lambda r: (_risk_sort_order.get(r.get("risk_level",""), 9), r.get("clause_id","")))
+        _risk_sort_order = {"immediate_correction": 0, "deadline_correction": 1, "improvement_plan": 2,
+                            "suggested_improvement": 3, "compliant": 9}
+        _risk_rows_sorted = sorted(_risk_rows, key=lambda r: (_risk_sort_order.get(r.get("risk_level"), 9),
+                                                              _clause_sort_key(r.get("clause_id"))))
         risk_tbl = doc.add_table(rows=1 + len(_risk_rows_sorted), cols=7)
         risk_tbl.style = "Table Grid"
         _risk_hdr_labels = dh["deep_s05_headers"]
@@ -1663,18 +2035,16 @@ def export_deep_report_word(
             cell = risk_tbl.rows[0].cells[ci]
             _bold_cell(cell, h, fill_hex="1F3864", font_color="FFFFFF", font_size=9)
         for ti, r in enumerate(_risk_rows_sorted, 1):
-            risk_level = r.get("risk_level", "").lower()
-            verdict = r.get("verdict", "")
+            risk_level = (r.get("risk_level") or "").lower()
             row_bg = "FFE0E0" if risk_level == "immediate_correction" else ("FFF2CC" if risk_level == "deadline_correction" else "E8F5E9")
             cells = risk_tbl.rows[ti].cells
-            ri_icon = "🔴" if risk_level == "immediate_correction" else ("🟡" if risk_level == "deadline_correction" else "🟢")
             vals = [
-                _s(r.get("clause_id", "")),
-                _s(r.get("clause_title", ""))[:60],
-                _s(r.get("doc_id", "")),
-                _s(r.get("verdict_label", verdict)),
-                f"{ri_icon} {_s(r.get('risk_label', risk_level))}",
-                _s(r.get("gap_severity", "")) or "—",
+                _s(r.get("clause_id") or _DASH),
+                _s(r.get("clause_title") or "")[:60],
+                _s(r.get("doc_id") or ""),
+                format_verdict_cell(r, lang),
+                format_risk_cell(r, lang),
+                _s(r.get("gap_severity") or "") or "—",
                 "" if "phase_4" in _skipped else _s(r.get("remediation_suggestion") or "")[:150],
             ]
             for ci, val in enumerate(vals):
@@ -1693,16 +2063,20 @@ def export_deep_report_word(
     total = summary.get("total_rows", len(flat_rows))
     flagged = summary.get("flagged_for_ra", 0)
 
-    from src.analysis.risk_matrix import VERDICT_DISPLAY, RISK_LEVEL_DISPLAY
+    from src.analysis.risk_matrix import RISK_LEVEL_DISPLAY
     _label_key = "label_en" if _lk == "en" else "label_ja" if _lk == "ja" else "label_zh"
     summary_text = dh["deep_s1_intro"].format(total=total)
-    for v, count in verdict_dist.items():
-        _vlabel = VERDICT_DISPLAY.get(v, {}).get(_label_key, v)
-        summary_text += f"  • {_vlabel}: {count}\n"
+    for v, count in _ordered_verdict_distribution(verdict_dist):
+        summary_text += f"  • {format_verdict_cell(v, lang)}: {count}\n"
+    # Compliance rate over assessed rows only + rows that could not be judged
+    _tally = summarize_verdict_tally(summary, flat_rows, lang)
+    summary_text += "\n" + "".join(f"  {line}\n" for line in _tally["lines"])
     summary_text += dh["deep_s1_risk"]
     for r, count in risk_dist.items():
+        if r in (None, "", "None"):
+            continue
         _rlabel = RISK_LEVEL_DISPLAY.get(r, {}).get(_label_key, r)
-        summary_text += f"  • {_rlabel}: {count}\n"
+        summary_text += f"  • {_s(_rlabel)}: {count}\n"
     if flagged:
         summary_text += dh["deep_s1_ra"].format(flagged=flagged)
 
@@ -1981,18 +2355,20 @@ def export_deep_report_word(
             "compliant":            "F2F2F2",
         }
         for ri, row in enumerate(flat_rows, 1):
-            rl = row.get("risk_level", "")
-            row_bg = _S6_RISK_FILL.get(rl, "FFFFFF")
+            rl = row.get("risk_level") or ""
+            # "Cannot judge" rows have no risk level: neutral grey, not white/green.
+            row_bg = _S6_RISK_FILL.get(rl) or (_UNASSESSED_FILL_HEX if _is_unassessed(row.get("verdict")) else "FFFFFF")
             row_cells = tbl.rows[ri].cells
-            row_cells[0].text = _s(f"{row.get('clause_id', '')} {row.get('clause_title', '')}")
-            row_cells[1].text = _s(f"{row.get('doc_id', '')}")
-            row_cells[2].text = _s(row.get("audit_impact", ""))
-            row_cells[3].text = _s(f"{row.get('verdict_icon', '')} {row.get('verdict_label', '')}")
-            row_cells[4].text = _s(f"{row.get('risk_icon', '')} {row.get('risk_label', '')}")
-            row_cells[5].text = _s(row.get("gap_severity", "") or "")
+            row_cells[0].text = _s(" ".join(x for x in (row.get("clause_id") or "", row.get("clause_title") or "") if x) or _DASH)
+            row_cells[1].text = _s(row.get("doc_id") or "")
+            row_cells[2].text = _s(row.get("audit_impact") or "")
+            row_cells[3].text = format_verdict_cell(row, lang)
+            row_cells[4].text = format_risk_cell(row, lang)
+            row_cells[5].text = _s(row.get("gap_severity") or "")
             row_cells[6].text = "⚠️" if row.get("flagged_for_ra") else ""
-            row_cells[7].text = _s(_pipeline_status_str(row.get("phase_status_summary", {})))
-            for ci in range(8):
+            row_cells[7].text = _s(_pipeline_status_str(row.get("phase_status_summary")))
+            row_cells[8].text = format_verdict_remark(row, lang)
+            for ci in range(len(headers)):
                 _shade_cell(row_cells[ci], row_bg)
                 for run in row_cells[ci].paragraphs[0].runs:
                     run.font.size = Pt(8)
@@ -2080,7 +2456,7 @@ def export_deep_report_excel(
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, PatternFill
-    from src.analysis.risk_matrix import VERDICT_DISPLAY, RISK_LEVEL_DISPLAY
+    from src.analysis.risk_matrix import RISK_LEVEL_DISPLAY
 
     _lk = _lang_key(lang)
     dh = _EXPORT_HEADERS[_lk]
@@ -2114,13 +2490,22 @@ def export_deep_report_excel(
         (dh["xl_flagged_ra"], summary.get("flagged_for_ra", 0)),
     ]
     verdict_dist = summary.get("verdict_distribution", {})
-    for v, count in verdict_dist.items():
-        _vlabel = VERDICT_DISPLAY.get(v, {}).get(_label_key, v)
-        summary_data.append((f"{dh['xl_verdict_prefix']}{_vlabel}", count))
+    for v, count in _ordered_verdict_distribution(verdict_dist):
+        summary_data.append((f"{dh['xl_verdict_prefix']}{format_verdict_cell(v, lang, with_icon=False)}", count))
+    # Compliance rate over assessed rows only; "cannot judge" rows counted separately
+    _tally_xl = summarize_verdict_tally(summary, flat_rows, lang)
+    _ttx = _TALLY_TEXT[_lk]
+    summary_data.append((_ttx["rate_label"], _tally_xl["rate_text"]))
+    summary_data.append((_ttx["findings_label"], _tally_xl["findings"]))
+    summary_data.append((_ttx["unassessed_label"], _tally_xl["unassessed"]))
+    for _line in _tally_xl["lines"]:
+        summary_data.append(("", _line))
     risk_dist = summary.get("risk_distribution", {})
     for r, count in risk_dist.items():
+        if r in (None, "", "None"):
+            continue
         _rlabel = RISK_LEVEL_DISPLAY.get(r, {}).get(_label_key, r)
-        summary_data.append((f"{dh['xl_risk_prefix']}{_rlabel}", count))
+        summary_data.append((f"{dh['xl_risk_prefix']}{_s(_rlabel)}", count))
 
     for ri, (label, value) in enumerate(summary_data, 1):
         c1 = ws_sum.cell(row=ri, column=1, value=label)
@@ -2147,28 +2532,23 @@ def export_deep_report_excel(
         else:
             c.fill = header_fill
             c.font = header_font
+    _unassessed_fill = PatternFill(start_color=_UNASSESSED_FILL_HEX, end_color=_UNASSESSED_FILL_HEX, fill_type="solid")
     for ri, row in enumerate(flat_rows, 2):
-        ws_comp.cell(row=ri, column=1, value=_s(row.get("clause_id", "")))
-        ws_comp.cell(row=ri, column=2, value=_s(row.get("clause_title", "")))
-        ws_comp.cell(row=ri, column=3, value=_s(row.get("doc_id", "")))
-        ws_comp.cell(row=ri, column=4, value=_s(row.get("doc_title", "")))
-        ws_comp.cell(row=ri, column=5, value=_s(row.get("audit_impact", "")))
-        ws_comp.cell(row=ri, column=6, value=_s(row.get("audit_question", "")))
-        ws_comp.cell(
-            row=ri,
-            column=7,
-            value=_s(f"{row.get('verdict_icon', '')} {row.get('verdict_label', '')}"),
-        )
-        ws_comp.cell(
-            row=ri,
-            column=8,
-            value=_s(f"{row.get('risk_icon', '')} {row.get('risk_label', '')}"),
-        )
-        ws_comp.cell(row=ri, column=9, value=_s(row.get("gap_severity", "") or ""))
+        ws_comp.cell(row=ri, column=1, value=_s(row.get("clause_id") or ""))
+        ws_comp.cell(row=ri, column=2, value=_s(row.get("clause_title") or ""))
+        ws_comp.cell(row=ri, column=3, value=_s(row.get("doc_id") or ""))
+        ws_comp.cell(row=ri, column=4, value=_s(row.get("doc_title") or ""))
+        ws_comp.cell(row=ri, column=5, value=_s(row.get("audit_impact") or ""))
+        ws_comp.cell(row=ri, column=6, value=_s(row.get("audit_question") or ""))
+        _vc = ws_comp.cell(row=ri, column=7, value=format_verdict_cell(row, lang))
+        if _is_unassessed(row.get("verdict")):
+            _vc.fill = _unassessed_fill
+        ws_comp.cell(row=ri, column=8, value=format_risk_cell(row, lang))
+        ws_comp.cell(row=ri, column=9, value=_s(row.get("gap_severity") or ""))
         ws_comp.cell(
             row=ri,
             column=10,
-            value=f"{row.get('evidence_found', 0)}/{row.get('evidence_total', 0)}",
+            value=f"{row.get('evidence_found') or 0}/{row.get('evidence_total') or 0}",
         )
         ws_comp.cell(row=ri, column=11, value="Y" if row.get("flagged_for_ra") else "")
         override = row.get("ra_override")
@@ -2186,7 +2566,8 @@ def export_deep_report_excel(
         if "phase_5" not in _skipped_xl:
             ws_comp.cell(row=ri, column=16, value=_s(_safe_str(row.get("analyzer_position"), 500)))
             ws_comp.cell(row=ri, column=17, value=_s(_safe_str(row.get("verifier_position"), 500)))
-        ws_comp.cell(row=ri, column=18, value=_s(_pipeline_status_str(row.get("phase_status_summary", {}))))
+        ws_comp.cell(row=ri, column=18, value=_s(_pipeline_status_str(row.get("phase_status_summary"))))
+        ws_comp.cell(row=ri, column=19, value=format_verdict_remark(row, lang))
 
     # ── Sheet: Phase Progress (unified single table) ──
     _prog = progress or {}
@@ -2429,7 +2810,7 @@ def export_deep_report_excel(
                     _p5_seen[key]["rounds"].extend(rds)
             except Exception:
                 pass
-        for ri, entry in enumerate(sorted(_p5_seen.values(), key=lambda x: x["clause_id"]), 2):
+        for ri, entry in enumerate(sorted(_p5_seen.values(), key=lambda x: (_clause_sort_key(x["clause_id"]), str(x["doc_id"] or ""))), 2):
             rds = entry.get("rounds", [])
             # Merge first round data
             r1_a = (rds[0].get("analyzer") or {}) if rds else {}
@@ -2437,9 +2818,9 @@ def export_deep_report_excel(
             # Find matching flat_row for verdict/agreed/qa
             fr = next((r for r in flat_rows if r.get("clause_id") == entry["clause_id"] and r.get("doc_id") == entry["doc_id"]), {})
             qa = fr.get("qa_audit") or {}
-            row_verdict = fr.get("verdict", "")
-            row_rl = fr.get("risk_level", "")
-            row_fill_xe = _RISK_XE_FILL.get(row_rl)
+            row_verdict = fr.get("verdict")
+            row_rl = fr.get("risk_level")
+            row_fill_xe = _RISK_XE_FILL.get(row_rl) or (_unassessed_fill if _is_unassessed(row_verdict) else None)
             a_ev_list = r1_a.get("key_evidence") or []
             a_ev_str = "; ".join(str(e)[:100] for e in a_ev_list[:3])
             v_chal_list = r1_v.get("challenges") or []
@@ -2449,9 +2830,9 @@ def export_deep_report_excel(
             )
             row_vals = [
                 _s(entry["clause_id"]),
-                _s(entry["clause_title"][:80]),
+                _s(entry["clause_title"] or "")[:80],
                 _s(entry["doc_id"]),
-                _s(fr.get("verdict_label", row_verdict)),
+                format_verdict_cell(row_verdict, lang),
                 "Y" if fr.get("verification_agreed") else "N",
                 "⚠️" if fr.get("flagged_for_ra") else "",
                 len(rds),
@@ -2481,7 +2862,7 @@ def export_deep_report_excel(
             v_chal_list = r1_v.get("challenges") or []
             row_vals = [
                 _s(clause.get("clause_id", "")), _s(clause.get("clause_title", "")), _s(clause.get("doc_id", "")),
-                _s(clause.get("verdict", "")),
+                format_verdict_cell(clause.get("verdict"), lang),
                 "Y" if clause.get("agreed") else "N",
                 "Y" if clause.get("flagged_for_ra") else "",
                 len(rounds),
@@ -2500,8 +2881,8 @@ def export_deep_report_excel(
         for ri, row in enumerate(flat_rows, 2):
             qa = row.get("qa_audit") or {}
             row_vals = [
-                _s(row.get("clause_id","")), _s(row.get("clause_title","")[:80]), _s(row.get("doc_id","")),
-                _s(row.get("verdict_label", row.get("verdict",""))),
+                _s(row.get("clause_id") or ""), _s(row.get("clause_title") or "")[:80], _s(row.get("doc_id") or ""),
+                format_verdict_cell(row, lang),
                 "Y" if row.get("verification_agreed") else "N",
                 "⚠️" if row.get("flagged_for_ra") else "",
                 str(row.get("verification_rounds", "")),
@@ -2612,9 +2993,21 @@ def export_deep_report_excel(
     # ── Sheet: 風險分析 / Risk Analysis ──
     _risk_sheet_name = {"zh": "風險分析", "en": "Risk Analysis", "ja": "リスク分析"}[_lk]
     ws_risk = wb.create_sheet(_risk_sheet_name)
-    _risk_prio = {"immediate_correction": 0, "deadline_correction": 1, "improvement_plan": 2, "compliant": 9}
-    _risk_rows_xl = sorted(flat_rows, key=lambda r: (_risk_prio.get(r.get("risk_level",""), 9), r.get("clause_id","")))
-    _risk_hdrs = ["優先度", "條款 ID", "條款名稱", "文件 ID", "判定", "判定圖示", "風險等級", "差距嚴重度", "RA 標記", "改善建議", "法規引用"]
+    _risk_prio = {"immediate_correction": 0, "deadline_correction": 1, "improvement_plan": 2,
+                  "suggested_improvement": 3, "compliant": 9}
+
+    def _risk_row_prio(r):
+        # "Cannot judge" rows (no risk level) after every assessed row.
+        if not r.get("risk_level") and _is_unassessed(r.get("verdict")):
+            return 10
+        return _risk_prio.get(r.get("risk_level"), 9)
+
+    _risk_rows_xl = sorted(flat_rows, key=lambda r: (_risk_row_prio(r), _clause_sort_key(r.get("clause_id"))))
+    _risk_hdrs = {
+        "zh": ["優先度", "條款 ID", "條款名稱", "文件 ID", "判定", "判定圖示", "風險等級", "差距嚴重度", "RA 標記", "改善建議", "法規引用", "備註"],
+        "en": ["Priority", "Clause ID", "Clause Title", "Doc ID", "Verdict", "Verdict Icon", "Risk Level", "Gap Severity", "RA Flag", "Improvement Suggestion", "Regulation Cite", "Remarks"],
+        "ja": ["優先度", "条項ID", "条項名", "文書ID", "判定", "判定アイコン", "リスクレベル", "ギャップ重大度", "RAフラグ", "改善提案", "規制引用", "備考"],
+    }[_lk]
     for ci, h in enumerate(_risk_hdrs, 1):
         c = ws_risk.cell(row=1, column=ci, value=h)
         c.fill = header_fill; c.font = header_font
@@ -2624,21 +3017,22 @@ def export_deep_report_excel(
         "improvement_plan":     PatternFill(start_color="E8F5E9", end_color="E8F5E9", fill_type="solid"),
         "compliant":            PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid"),
     }
-    _PRIO_LABEL = {"immediate_correction": "🔴 立即改正", "deadline_correction": "🟡 期限改正", "improvement_plan": "🟢 改進計劃", "compliant": "✅ 符合"}
+    from src.analysis.risk_matrix import VERDICT_DISPLAY as _VD
     for ri2, row in enumerate(_risk_rows_xl, 2):
-        rl = row.get("risk_level", "")
-        row_fill = _RISK_FILL.get(rl)
+        rl = row.get("risk_level") or ""
+        row_fill = _RISK_FILL.get(rl) or (_unassessed_fill if _is_unassessed(row.get("verdict")) else None)
         vals = [
-            _PRIO_LABEL.get(rl, rl),
-            _s(row.get("clause_id","")), _s(row.get("clause_title","")[:60]),
-            _s(row.get("doc_id","")),
-            _s(row.get("verdict_label", row.get("verdict",""))),
-            _s(row.get("verdict_icon","")),
-            _s(row.get("risk_label", rl)),
-            _s(row.get("gap_severity","") or "—"),
+            format_risk_cell(rl, lang),
+            _s(row.get("clause_id") or ""), _s(row.get("clause_title") or "")[:60],
+            _s(row.get("doc_id") or ""),
+            format_verdict_cell(row, lang, with_icon=False),
+            _s((_VD.get(str(row.get("verdict"))) or {}).get("icon", "")),
+            format_risk_cell(rl, lang, with_icon=False),
+            _s(row.get("gap_severity") or "—"),
             "⚠️" if row.get("flagged_for_ra") else "",
             _s(_safe_str(row.get("remediation_suggestion"), 300)),
             _s(_safe_str(row.get("remediation_regulation_cite"), 200)),
+            format_verdict_remark(row, lang),
         ]
         for ci2, v in enumerate(vals, 1):
             c = ws_risk.cell(row=ri2, column=ci2, value=v)
@@ -2652,6 +3046,7 @@ def export_deep_report_excel(
     ws_risk.column_dimensions["E"].width = 14
     ws_risk.column_dimensions["J"].width = 50
     ws_risk.column_dimensions["K"].width = 30
+    ws_risk.column_dimensions["L"].width = 50
 
     try:
         _append_crawl_status_excel(wb, _load_crawl_results(), lang)
@@ -2883,9 +3278,11 @@ _STATUS_ICONS = {"completed": "✓", "skipped": "↷", "failed": "✗", "running
 
 
 def _pipeline_status_str(phase_status_summary: dict) -> str:
+    if not isinstance(phase_status_summary, dict):
+        phase_status_summary = {}
     parts = []
     for p in _PHASE_ORDER:
-        st = phase_status_summary.get(p, "pending")
+        st = phase_status_summary.get(p) or "pending"
         icon = _STATUS_ICONS.get(st, "?")
         parts.append(f"{_PHASE_LABELS[p]}{icon}")
     return " ".join(parts)
@@ -3213,7 +3610,9 @@ def _render_role_content(paragraph, data: dict) -> None:
         elif key == "response" and isinstance(val, str):
             # Try to parse as JSON, otherwise show plain
             try:
-                parsed_resp = json.loads(val.strip().lstrip("```json").lstrip("```").rstrip("```").strip())
+                # B005: lstrip("```json") strips a CHARACTER SET (` j s o n), so a
+                # bare value like "null" lost its leading "n"; remove the fence instead.
+                parsed_resp = json.loads(_strip_md_fence(val))
                 if isinstance(parsed_resp, dict):
                     for sec_title, sec_data in parsed_resp.items():
                         parts.append(f"  【{sec_title}】")

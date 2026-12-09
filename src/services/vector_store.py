@@ -1,6 +1,13 @@
 """
 ChromaDB vector store service for QMS document semantic search. (P1-1)
 Singleton with graceful degraded mode when chromadb unavailable.
+
+Feedback 1207 (bug 8): the vector id / metadata scheme is owned by
+``src.services.rag_ingestion`` (see its module docstring).  This class adds the
+generic primitives it needs to replace a document's vectors — ``get_vectors``
+(by ids / metadata filter / all), ``delete_vectors`` and ``can_embed`` — and
+``add_document`` now reports whether the vector was stored.  Every method is a
+logged no-op when ChromaDB or the embedding model is unavailable; none raises.
 """
 from __future__ import annotations
 import logging
@@ -78,17 +85,73 @@ class VectorStore:
             self._embedding_unavailable_logged = True
         return False
 
-    async def add_document(self, doc_id: str, content: str, metadata: dict) -> None:
+    async def add_document(self, doc_id: str, content: str, metadata: dict) -> bool:
+        """Upsert one vector.  Returns True when it was stored, False when the
+        store is degraded, embeddings are unavailable or the write failed
+        (callers that ignore the result keep the old fire-and-forget usage)."""
         if self._degraded or self._collection is None:
-            return
+            return False
         if not await self._embedding_ready():
-            return
+            return False
         try:
             vecs = await self._provider().embed_texts([content])
             safe = {k: v if isinstance(v, (str, int, float, bool)) else str(v) for k, v in metadata.items()}
             self._collection.upsert(ids=[doc_id], embeddings=[vecs[0]], documents=[content], metadatas=[safe])
+            return True
         except Exception as exc:
             logger.error("add_document failed (doc_id=%s): %s", doc_id, exc)
+            return False
+
+    async def can_embed(self) -> bool:
+        """True when vectors can actually be written (ChromaDB + embeddings)."""
+        if self._degraded or self._collection is None:
+            return False
+        try:
+            return await self._embedding_ready()
+        except Exception as exc:
+            logger.warning("Embedding provider check failed: %s", exc)
+            return False
+
+    async def get_vectors(
+        self, ids: Optional[list] = None, where: Optional[dict] = None
+    ) -> Optional[dict]:
+        """Return ``{vector_id: metadata}`` for the given ids, the metadata
+        filter ``where`` (e.g. ``{"doc_id": "SOP-001"}``), or every vector when
+        both are None.  Returns None when the store is unavailable or the query
+        failed, so callers can tell "nothing stored" ({}) from "unknown"."""
+        if self._degraded or self._collection is None:
+            return None
+        if ids is not None and not ids:
+            return {}
+        try:
+            kwargs = {"include": ["metadatas"]}
+            if ids is not None:
+                kwargs["ids"] = list(ids)
+            if where:
+                kwargs["where"] = where
+            res = self._collection.get(**kwargs)
+            got_ids = list(res.get("ids") or [])
+            metas = list(res.get("metadatas") or [])
+            metas += [None] * (len(got_ids) - len(metas))
+            return {i: dict(m or {}) for i, m in zip(got_ids, metas)}
+        except Exception as exc:
+            logger.error("get_vectors failed (where=%s): %s", where, exc)
+            return None
+
+    async def delete_vectors(self, ids: list) -> bool:
+        """Delete the given vector ids; True on success (also for an empty
+        list), False when the store is unavailable or the delete failed."""
+        if self._degraded or self._collection is None:
+            return False
+        ids = list(ids or [])
+        if not ids:
+            return True
+        try:
+            self._collection.delete(ids=ids)
+            return True
+        except Exception as exc:
+            logger.error("delete_vectors failed (%d ids): %s", len(ids), exc)
+            return False
 
     async def search_similar(self, query: str, n_results: int = 5) -> list[dict]:
         if self._degraded or self._collection is None:

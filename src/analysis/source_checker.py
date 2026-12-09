@@ -6,9 +6,10 @@ Batch URL re-verification at the end of the pipeline.
 
 After Phase 5 completes, this phase re-fetches all URLs referenced
 in the regulatory data used during analysis and verifies:
-  1. URL is still accessible (HTTP 200)
-  2. Content hasn't changed significantly since crawl time
-  3. Flags any broken or significantly changed sources
+  1. URL is still accessible (any 2xx, after redirects)
+  2. Content has changed since the previous check — only when a like-for-like
+     comparison exists (see ``verify_url``); otherwise "not verified"
+  3. Flags any broken or changed sources
 
 No LLM involved — pure HTTP verification.
 """
@@ -16,7 +17,12 @@ No LLM involved — pure HTTP verification.
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
+import re
+import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 from src.analysis.state import (
@@ -27,10 +33,36 @@ from src.analysis.state import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "run_source_check",
     "verify_url",
 ]
+
+
+# Validators (ETag / Last-Modified / SHA-256 of the raw bytes) recorded by the
+# previous check of each URL.  The regulatory store's ``content_hash`` is a
+# hash of the CONVERTED MARKDOWN ("sha256:…"), not of the HTTP bytes, so it can
+# never be compared with a fresh download — comparing them reported every
+# source as "changed".  Change detection therefore compares a URL with its own
+# previous check.
+SOURCE_BASELINE_FILE = Path("data/source_check/url_baselines.json")
+
+# Bodies are hashed up to this size: bounded memory and time per URL; the
+# same cap is used on every check, so the hashes stay comparable.
+MAX_CONTENT_BYTES = 2 * 1024 * 1024
+
+# Many regulator sites answer HEAD with one of these although GET works.
+_HEAD_RETRY_WITH_GET = frozenset({400, 403, 405, 406, 501})
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+_BARE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 # ============================================================
@@ -38,63 +70,188 @@ __all__ = [
 # ============================================================
 
 
+def _compare_content(
+    current: dict, baseline: Optional[dict], expected_hash: Optional[str]
+) -> tuple[Optional[bool], str]:
+    """(content_changed, basis) — None / "not_verified" without a like-for-like pair.
+
+    Evidence of EQUALITY wins over evidence of difference: the same bytes with
+    a different ETag (load-balanced servers hand out per-backend ETags, some
+    append an encoding suffix) are not a change, and neither is an unchanged
+    ETag on a page whose bytes carry a per-request token.  "Changed" is
+    reported only when every validator both checks have in common differs.
+
+    Two cases are NOT decided (None, "not_verified"): differing hashes with
+    no ETag pair but an EQUAL Last-Modified on both sides (the evidence
+    contradicts itself), and two downloads cut at the size cap whose prefixes
+    are equal when no equal ETag / Last-Modified pair backs it up (only the
+    first part was compared).  With such a pair the answer is
+    (False, "etag") / (False, "last_modified").
+    """
+    prev = baseline if isinstance(baseline, dict) else {}
+    cur_hash = current.get("current_hash")
+    etag_pair = bool(prev.get("etag") and current.get("etag"))
+    lm_pair = bool(prev.get("last_modified") and current.get("last_modified"))
+    same_cut = bool(prev.get("truncated")) == bool(current.get("truncated")) and (
+        not current.get("truncated") or prev.get("bytes_read") == current.get("bytes_read")
+    )
+    hash_pair = bool(cur_hash and prev.get("sha256") and same_cut)
+
+    if hash_pair and prev["sha256"] == cur_hash:
+        if not current.get("truncated"):
+            return False, "sha256"
+        # Equal PREFIXES of two over-long bodies prove nothing about the rest.
+        if etag_pair and prev["etag"] == current["etag"]:
+            return False, "etag"
+        if lm_pair and prev["last_modified"] == current["last_modified"]:
+            return False, "last_modified"
+        return None, "not_verified"
+    if etag_pair and prev["etag"] == current["etag"]:
+        return False, "etag"
+    if hash_pair and not etag_pair and lm_pair and prev["last_modified"] == current["last_modified"]:
+        return None, "not_verified"
+    if hash_pair:
+        return True, "sha256"
+    if etag_pair:
+        return True, "etag"
+    if cur_hash and expected_hash and not current.get("truncated"):
+        return expected_hash.lower() != cur_hash, "sha256"
+    if lm_pair:
+        return prev["last_modified"] != current["last_modified"], "last_modified"
+    return None, "not_verified"
+
+
 def verify_url(
     url: str,
     expected_hash: Optional[str] = None,
     timeout: int = 15,
+    *,
+    baseline: Optional[dict] = None,
+    verify_content: Optional[bool] = None,
+    max_bytes: int = MAX_CONTENT_BYTES,
 ) -> dict:
-    """Verify a single URL is accessible and content hasn't changed.
+    """Verify a single URL is accessible and whether its content changed.
+
+    ``content_changed`` is three-valued: True / False only when a
+    like-for-like comparison exists (``content_check`` names it: "etag",
+    "sha256" or "last_modified"), otherwise None = not verified.
 
     Args:
         url: URL to verify
-        expected_hash: SHA-256 hash of previously crawled content (optional)
-        timeout: HTTP request timeout in seconds
+        expected_hash: bare SHA-256 hex of the raw response bytes from an
+            earlier check (the ``current_hash`` this returns).  A
+            "sha256:"-prefixed store hash of converted markdown is a different
+            thing and is ignored.
+        timeout: HTTP request timeout in seconds (per request)
+        baseline: validators recorded by an earlier check of this URL
+            ({"etag", "last_modified", "sha256", "bytes_read", "truncated"}).
+        verify_content: fetch the body to compare it; default: when there is
+            something to compare with.
+        max_bytes: read at most this many bytes of the body.
 
     Returns:
         dict with verification results
     """
     import urllib.request
     import urllib.error
+    from src.utils.url_guard import (
+        UrlNotAllowedError,
+        build_guarded_opener,
+        check_http_url_syntax,
+    )
 
     result = {
         "url": url,
         "accessible": False,
         "status_code": None,
         "content_changed": None,
+        "content_check": "not_verified",
         "error": None,
         "checked_at": time.time(),
     }
 
-    try:
+    comparable_hash = (
+        expected_hash
+        if isinstance(expected_hash, str) and _BARE_SHA256_RE.match(expected_hash)
+        else None
+    )
+    want_body = (
+        bool(verify_content)
+        if verify_content is not None
+        else bool(comparable_hash or baseline)
+    )
+
+    # URLs come from crawled / uploaded text: only http(s) to public addresses,
+    # every connection (redirect hops included) vetted at connect time.
+    opener = build_guarded_opener()
+
+    def _open(method: str):
         req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-            },
+            url, headers={"User-Agent": _USER_AGENT}, method=method
         )
-        # Use HEAD first for speed, fall back to GET if needed
-        req.method = "HEAD"
+        return opener.open(req, timeout=timeout)
 
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            result["status_code"] = resp.status
-            result["accessible"] = resp.status == 200
-
-        # If we have an expected hash and URL is accessible, do a GET to verify content
-        if expected_hash and result["accessible"]:
-            req.method = "GET"
+    try:
+        ok_syntax, syntax_reason = check_http_url_syntax(url)
+        if not ok_syntax:
+            raise UrlNotAllowedError(syntax_reason)
+        # A body is needed → one GET.  Otherwise HEAD (cheaper), retried
+        # once with GET when the server rejects HEAD itself: those used to
+        # be reported as broken sources.
+        try:
+            response = _open("GET" if want_body else "HEAD")
+        except urllib.error.HTTPError as e:
+            if want_body or e.code not in _HEAD_RETRY_WITH_GET:
+                raise
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    content = resp.read()
-                    current_hash = hashlib.sha256(content).hexdigest()
-                    result["content_changed"] = current_hash != expected_hash
-                    result["current_hash"] = current_hash
+                e.close()  # the rejected HEAD response holds a socket
             except Exception:
-                # Can't verify content, but URL is accessible
-                result["content_changed"] = None
+                pass
+            response = _open("GET")
+
+        with response as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            result["status_code"] = status
+            # Any 2xx is reachable (urlopen has already followed redirects).
+            result["accessible"] = status is not None and 200 <= int(status) < 300
+            if not result["accessible"]:
+                result["error"] = f"HTTP {status}"
+            try:
+                final_url = resp.geturl()
+            except Exception:
+                final_url = None
+            if final_url and final_url != url:
+                result["final_url"] = final_url
+            headers = getattr(resp, "headers", None)
+            if headers is not None:
+                result["etag"] = headers.get("ETag") or None
+                result["last_modified"] = headers.get("Last-Modified") or None
+
+            if result["accessible"] and want_body:
+                try:
+                    body = resp.read(max_bytes + 1)
+                    truncated = len(body) > max_bytes
+                    body = body[:max_bytes]
+                    result["current_hash"] = hashlib.sha256(body).hexdigest()
+                    result["bytes_read"] = len(body)
+                    result["truncated"] = truncated
+                except Exception as read_err:
+                    # Reachable, but the content could not be read: unverified.
+                    result["content_error"] = str(read_err)[:200]
+
+        if result["accessible"]:
+            changed, basis = _compare_content(result, baseline, comparable_hash)
+            result["content_changed"] = changed
+            result["content_check"] = basis
+
+    except UrlNotAllowedError as e:
+        # Refused before / while connecting: nothing was fetched.
+        result["accessible"] = False
+        result["status_code"] = None
+        result["blocked"] = True
+        result["error"] = f"blocked: {e.reason}"
 
     except urllib.error.HTTPError as e:
         result["status_code"] = e.code
@@ -150,6 +307,69 @@ def _collect_urls_from_pipeline(state: PipelineState) -> list[dict]:
         return []
 
 
+def _load_baselines() -> dict:
+    """url → validators recorded by the previous check ({} when none / unreadable)."""
+    try:
+        data = json.loads(SOURCE_BASELINE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.warning("Source-check baselines unreadable (%s): starting afresh", exc)
+        return {}
+    urls = data.get("urls") if isinstance(data, dict) else None
+    return urls if isinstance(urls, dict) else {}
+
+
+def _save_baselines(baselines: dict) -> None:
+    from src.utils.safe_io import atomic_write_json
+
+    try:
+        SOURCE_BASELINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(SOURCE_BASELINE_FILE, {"version": 1, "urls": baselines})
+    except Exception as exc:
+        # Losing the baselines only means the next check cannot compare.
+        logger.warning("Could not save source-check baselines: %s", exc)
+
+
+_BASELINE_LOCK = threading.Lock()
+
+
+def _merge_save_baselines(updated: dict) -> None:
+    """Re-load the file and merge in only the URLs this run checked, under a
+    lock: two concurrent runs would otherwise overwrite each other's
+    baselines (in-process only; no cross-process locking)."""
+    if not updated:
+        return
+    with _BASELINE_LOCK:
+        current = _load_baselines()
+        current.update(updated)
+        _save_baselines(current)
+
+
+def _baseline_from(verification: dict, previous: Optional[dict] = None) -> Optional[dict]:
+    """The validators of a successful check, to compare against next time.
+
+    When the body could not be read this time (no hash) the hash fields of the
+    ``previous`` record are kept: replacing a record that held a sha256 with an
+    ETag-only one would throw away the only like-for-like comparison.
+    """
+    record = {
+        "etag": verification.get("etag"),
+        "last_modified": verification.get("last_modified"),
+        "sha256": verification.get("current_hash"),
+        "bytes_read": verification.get("bytes_read"),
+        "truncated": verification.get("truncated"),
+        "checked_at": verification.get("checked_at"),
+    }
+    if not record["sha256"] and isinstance(previous, dict) and previous.get("sha256"):
+        record["sha256"] = previous.get("sha256")
+        record["bytes_read"] = previous.get("bytes_read")
+        record["truncated"] = previous.get("truncated")
+    if not (record["etag"] or record["last_modified"] or record["sha256"]):
+        return None
+    return record
+
+
 # ============================================================
 # Phase execution
 # ============================================================
@@ -178,7 +398,9 @@ def run_source_check(
         lang: UI language code (e.g., 'zh-TW', 'en', 'ja')
 
     Returns:
-        PhaseResult with verification summary
+        PhaseResult with verification summary.  ``content_changed`` counts
+        only VERIFIED changes; ``content_not_verified`` counts reachable URLs
+        with nothing like-for-like to compare (e.g. the first check of a URL).
     """
     lk = _lang_key(lang)
     _no_urls_msg = {
@@ -206,20 +428,24 @@ def run_source_check(
         if len(url_entries) > max_urls:
             url_entries = url_entries[:max_urls]
 
-        # Verify each URL
+        # Verify each URL.  The store's content_hash (hash of the converted
+        # markdown) is deliberately NOT passed: it is not comparable with the
+        # downloaded bytes and made every source count as "changed".
+        baselines = _load_baselines() if not skip_content_verify else {}
+        updated_baselines: dict = {}  # only the URLs this run checked
         results: list[dict] = []
         accessible_count = 0
         broken_count = 0
         changed_count = 0
+        unchanged_count = 0
+        not_verified_count = 0
 
         for entry in url_entries:
-            expected_hash = (
-                entry.get("content_hash") if not skip_content_verify else None
-            )
             verification = verify_url(
                 url=entry["url"],
-                expected_hash=expected_hash,
                 timeout=timeout_per_url,
+                baseline=baselines.get(entry["url"]),
+                verify_content=not skip_content_verify,
             )
             verification["doc_id"] = entry.get("doc_id", "")
             verification["region"] = entry.get("region", "")
@@ -228,10 +454,24 @@ def run_source_check(
 
             if verification["accessible"]:
                 accessible_count += 1
-                if verification.get("content_changed") is True:
+                changed = verification.get("content_changed")
+                if changed is True:
                     changed_count += 1
+                elif changed is False:
+                    unchanged_count += 1
+                else:
+                    not_verified_count += 1
+                if not skip_content_verify:
+                    new_baseline = _baseline_from(
+                        verification, baselines.get(entry["url"])
+                    )
+                    if new_baseline is not None:
+                        updated_baselines[entry["url"]] = new_baseline
             else:
                 broken_count += 1
+
+        if not skip_content_verify:
+            _merge_save_baselines(updated_baselines)
 
         # Build summary
         summary = {
@@ -239,6 +479,8 @@ def run_source_check(
             "accessible": accessible_count,
             "broken": broken_count,
             "content_changed": changed_count,
+            "content_unchanged": unchanged_count,
+            "content_not_verified": not_verified_count,
             "verification_results": results,
         }
 

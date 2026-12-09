@@ -20,9 +20,15 @@ import re
 import json
 import time
 import base64
+import logging
 import platform
 from pathlib import Path
 from typing import TypedDict, Optional, Any
+
+# Broad ``except`` blocks below turn failures into an error OCRResult so one bad
+# file never crashes an upload; they log the traceback so a programming error
+# (e.g. a wrong keyword argument) can no longer be silently swallowed.
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -381,17 +387,30 @@ class VisionOCRProcessor:
     Signature detection is handled separately in app.py using pypdf image check.
     """
 
-    def __init__(self, llm_provider_manager=None):
+    def __init__(
+        self,
+        llm_provider_manager=None,
+        *,
+        provider_id: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ):
         """
         Initialize the Document Processor.
 
         Args:
-            llm_provider_manager: LLMProviderManager instance (creates new if None)
+            llm_provider_manager: LLMProviderManager instance.  Callers acting
+                for a user should pass the manager of that user's session (it
+                carries the user's provider and API key).
+            provider_id / api_key: used only when no manager is given, so a
+                caller without a manager can still select the user's provider
+                and key instead of the server default.  When ``api_key`` is
+                omitted, the key scoped to the current execution context
+                (``set_scoped_api_key``) is used.
         """
         if llm_provider_manager is None:
             from src.llm_providers import create_provider_manager
 
-            self.llm = create_provider_manager()
+            self.llm = create_provider_manager(provider_id, api_key=api_key)
         else:
             self.llm = llm_provider_manager
 
@@ -478,8 +497,9 @@ class VisionOCRProcessor:
                 )
 
         except Exception as e:
+            logger.exception("Document processing failed for %s", file_path)
             return self._error_result(
-                f"Processing failed: {str(e)}", start_time, file_type
+                f"Processing failed: {type(e).__name__}: {e}", start_time, file_type
             )
 
     def _process_with_markitdown(
@@ -651,6 +671,9 @@ class VisionOCRProcessor:
             total_confidence = 0.0
             fallback_used = True
             provider_used = ""
+            pages_with_text = 0
+            failed_pages: list[int] = []
+            first_error: Optional[str] = None
 
             for i, image in enumerate(images):
                 print(f"[INFO] LLM Vision OCR page {i + 1}/{page_count}...")
@@ -658,7 +681,13 @@ class VisionOCRProcessor:
                 image_base64 = self._pil_to_base64(image)
                 result = self._call_vision_llm(image_base64)
 
+                if result.get("success") and not (result.get("content") or "").strip():
+                    # A model that answers with empty text read nothing: count
+                    # the page as failed, not as an empty-but-OK page.
+                    result = {"success": False, "error": "empty OCR response"}
+
                 if result.get("success"):
+                    pages_with_text += 1
                     text_content = result.get("content", "")
                     markdown_content, metadata = self._parse_ocr_response(text_content)
 
@@ -691,9 +720,27 @@ class VisionOCRProcessor:
                         return self._error_result(
                             f"LLM 認證失敗: {error_detail}", start_time, "pdf"
                         )
+                    failed_pages.append(i + 1)
+                    if first_error is None:
+                        first_error = str(error_detail) or "OCR failed"
                     all_text.append(f"--- Page {i + 1} ---\n[OCR Failed]")
                     all_markdown.append(f"## Page {i + 1}\n\n[OCR Failed]")
                     total_confidence += 0.0
+
+            if pages_with_text == 0:
+                # Never hand the "[OCR Failed]" stubs to callers as document text
+                # (they only look at ``success``).
+                return self._error_result(
+                    f"OCR failed on all {page_count} page(s): {first_error}",
+                    start_time,
+                    "pdf",
+                )
+            if failed_pages:
+                all_elements["metadata"]["failed_pages"] = failed_pages
+                all_elements["metadata"]["ocr_warning"] = (
+                    f"OCR failed on page(s) {failed_pages} of {page_count}"
+                )
+                logger.warning("Vision OCR failed on pages %s of %s", failed_pages, page_count)
 
             processing_time = int((time.time() - start_time) * 1000)
             avg_confidence = total_confidence / page_count if page_count > 0 else 0.0
@@ -716,7 +763,10 @@ class VisionOCRProcessor:
             )
 
         except Exception as e:
-            return self._error_result(f"LLM Vision OCR failed: {e}", start_time, "pdf")
+            logger.exception("LLM Vision OCR failed for %s", pdf_path)
+            return self._error_result(
+                f"LLM Vision OCR failed: {type(e).__name__}: {e}", start_time, "pdf"
+            )
 
     @staticmethod
     def _merge_markitdown_text(result: OCRResult, markitdown_text: str) -> OCRResult:
@@ -787,8 +837,9 @@ class VisionOCRProcessor:
                 )
 
         except Exception as e:
+            logger.exception("Image OCR failed for %s", image_path)
             return self._error_result(
-                f"Image processing failed: {str(e)}", start_time, "image"
+                f"Image processing failed: {type(e).__name__}: {e}", start_time, "image"
             )
 
     # --------------------------------------------------------
@@ -991,11 +1042,13 @@ class VisionOCRProcessor:
             if response is None:
                 return None
 
-            if "[ERROR]" in response.get("content", ""):
-                print(f"[WARN] Native PDF OCR failed: {response.get('content')}")
+            from src.llm_providers import is_llm_error_response, llm_error_message
+
+            if is_llm_error_response(response, treat_empty_as_error=False):
+                print(f"[WARN] Native PDF OCR failed: {llm_error_message(response)}")
                 return None
 
-            text_content = response.get("content", "")
+            text_content = response.get("content") or ""
             markdown_content, metadata = self._parse_ocr_response(text_content)
             detected_elements = self._extract_detected_elements(metadata)
             processing_time = int((time.time() - start_time) * 1000)
@@ -1024,7 +1077,14 @@ class VisionOCRProcessor:
             )
 
         except Exception as e:
-            print(f"[WARN] Native PDF OCR error: {e}, falling back to pdf2image...")
+            # Falling back is right for provider errors, but log the traceback
+            # so a programming error here does not disappear silently.
+            logger.warning(
+                "Native PDF OCR error (%s: %s), falling back to pdf2image",
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
             return None
 
     def _call_vision_llm(self, image_base64: str) -> dict:
@@ -1038,24 +1098,30 @@ class VisionOCRProcessor:
             Dict with 'success', 'content', 'provider' keys
         """
         try:
+            from src.llm_providers import is_llm_error_response
+
             response = self.llm.vision_completion(
                 prompt=self.system_prompt,
                 image_base64=image_base64,
                 model=self.model_name or None,
             )
 
-            if "[ERROR]" in response.get("content", ""):
-                return {"success": False, "error": response.get("content")}
+            # Shared error check: also catches ``content=None`` / all_failed,
+            # which the old substring test turned into a TypeError.
+            if is_llm_error_response(response, treat_empty_as_error=False):
+                content = response.get("content") if isinstance(response, dict) else None
+                return {"success": False, "error": content or "LLM call failed"}
 
             return {
                 "success": True,
-                "content": response.get("content", ""),
+                "content": response.get("content") or "",
                 "provider": response.get("provider", self.llm.current_provider_id),
                 "fallback_used": response.get("fallback_used", False),
             }
 
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            logger.exception("Vision LLM call failed")
+            return {"success": False, "error": f"{type(e).__name__}: {e}"}
 
     def _extract_pdf_text(self, pdf_path: str, start_time: float) -> OCRResult:
         """Extract text from PDF using PyPDF2 (last resort fallback)"""
@@ -1190,20 +1256,30 @@ class VisionOCRProcessor:
 
 
 def process_document(
-    file_path: str, llm_provider_manager=None, model_name: str = ""
+    file_path: str,
+    llm_provider_manager=None,
+    model_name: str = "",
+    *,
+    provider_id: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> OCRResult:
     """
     Process a document file (PDF, Image, Word, Excel, PowerPoint, Text).
 
     Args:
         file_path: Path to document file
-        llm_provider_manager: Optional LLMProviderManager instance
+        llm_provider_manager: Optional LLMProviderManager instance (pass the
+            user's session manager — it carries the user's provider and key)
         model_name: Model to use for LLM fallback (empty string uses provider default)
+        provider_id / api_key: used only when no manager is given (see
+            ``VisionOCRProcessor``).
 
     Returns:
         OCRResult with extracted text and metadata
     """
-    processor = VisionOCRProcessor(llm_provider_manager)
+    processor = VisionOCRProcessor(
+        llm_provider_manager, provider_id=provider_id, api_key=api_key
+    )
     return processor.process_file(file_path, model_name=model_name)
 
 

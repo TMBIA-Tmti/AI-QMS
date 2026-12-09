@@ -4,8 +4,12 @@ Wraps lightrag-hku with EmbeddingProvider. Graceful degraded mode.
 """
 from __future__ import annotations
 import asyncio
+import contextlib
+import contextvars
+import functools
 import logging
 import os
+import weakref
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -24,7 +28,64 @@ except ImportError:
 _instance: Optional[Any] = None
 _initialized = False
 _init_failed = False
+# Server-default completion function (cached).  Built WITHOUT any session's
+# API key: only the operator's key from the environment may live here.
 _completion_fn: Optional[Any] = None
+
+# ── Which LLM (and therefore whose API key) LightRAG uses ────────────────────
+# LightRAG runs ``llm_model_func`` inside long-lived worker tasks created by
+# whichever call came first, so the session-scoped API key of the CURRENT
+# caller (a context variable) never reaches it, and a manager cached at first
+# use used to pin the first user's key for the whole process.  Instead:
+#   * callers pass their session's manager (``insert_document`` /
+#     ``query_knowledge(..., llm_manager=...)``) or set it for the current
+#     context with ``llm_manager_scope(manager)`` (for callers that go through
+#     ``lightrag_graph``);
+#   * a query hands that function to LightRAG per call (``QueryParam.model_func``);
+#   * an insert binds it module-wide for the duration of that insert; inserts
+#     are serialised (LightRAG processes its pipeline one at a time anyway);
+#   * without a caller manager the server's default key is used, never a
+#     previous user's.
+_context_llm_manager: "contextvars.ContextVar[Optional[Any]]" = contextvars.ContextVar(
+    "lightrag_llm_manager", default=None
+)
+_bound_completion_fn: Optional[Any] = None
+_insert_locks: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def llm_manager_scope(llm_manager: Any):
+    """Use ``llm_manager`` for LightRAG calls started in this context.
+
+    ``llm_manager`` is the session's ``LLMProviderManager`` (it carries the
+    user's own API key) or a plain completion callable.
+    """
+    token = _context_llm_manager.set(llm_manager)
+    try:
+        yield
+    finally:
+        _context_llm_manager.reset(token)
+
+
+def _caller_completion_fn(llm_manager: Any = None) -> Optional[Any]:
+    """Completion function of the caller (explicit manager > context scope)."""
+    mgr = llm_manager if llm_manager is not None else _context_llm_manager.get()
+    if mgr is None:
+        return None
+    fn = getattr(mgr, "completion", None)
+    if callable(fn):
+        return fn
+    return mgr if callable(mgr) else None
+
+
+def _insert_lock() -> asyncio.Lock:
+    """One insert lock per event loop (an asyncio.Lock binds to its loop)."""
+    loop = asyncio.get_running_loop()
+    lock = _insert_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _insert_locks[loop] = lock
+    return lock
 
 
 async def _embed(texts: list[str]):
@@ -53,9 +114,22 @@ async def _build_embed_func() -> Optional[Any]:
 def _get_completion_fn() -> Optional[Any]:
     """Resolve a `(messages, **kwargs) -> {"content": ...}` completion function.
 
+    The function bound by the insert in progress (the uploading session's
+    manager) wins; otherwise the server default (see ``_default_completion_fn``).
+    """
+    if _bound_completion_fn is not None:
+        return _bound_completion_fn
+    return _default_completion_fn()
+
+
+def _default_completion_fn() -> Optional[Any]:
+    """Server-default completion function (cached).
+
     Mirrors src.analysis.report_api._get_llm_completion_fn_standalone: prefer the
     provider saved in user settings (so LightRAG uses the same model the user
-    picked in the UI), falling back to the project-wide default provider.
+    picked in the UI), falling back to the project-wide default provider.  The
+    manager is built in an EMPTY context, so it can only carry the server's own
+    key — never the session key of whoever happened to trigger the first call.
     """
     global _completion_fn
     if _completion_fn is not None:
@@ -66,12 +140,23 @@ def _get_completion_fn() -> Optional[Any]:
 
         settings = load_user_settings()
         provider_id = settings.get("provider_id") if settings else None
-        manager = create_provider_manager(provider_id)
+        manager = contextvars.Context().run(create_provider_manager, provider_id)
         _completion_fn = manager.completion
     except Exception as exc:
         logger.warning("LightRAG: failed to resolve LLM completion function: %s", exc)
         _completion_fn = None
     return _completion_fn
+
+
+async def _default_llm_model_func(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    history_messages: Optional[list] = None,
+    **kwargs: Any,
+) -> str:
+    """``llm_model_func`` pinned to the server default (ignores a bound insert fn)."""
+    kwargs["_qms_completion_fn"] = _default_completion_fn()
+    return await _llm_model_func(prompt, system_prompt, history_messages, **kwargs)
 
 
 async def _llm_model_func(
@@ -87,10 +172,18 @@ async def _llm_model_func(
     lightrag.llm.openai.openai_complete_if_cache for the expected signature.
     We bridge it to the project's LLMProviderManager.completion, which already
     handles provider selection, fallback chains and local-model reconnection.
+
+    ``_qms_completion_fn`` (internal keyword) pins the completion function of
+    one query — the caller's session manager — see ``query_knowledge``.
     """
-    completion_fn = _get_completion_fn()
+    if "_qms_completion_fn" in kwargs:
+        completion_fn = kwargs.pop("_qms_completion_fn")
+    else:
+        completion_fn = _get_completion_fn()
     if completion_fn is None:
-        return ""
+        # Returning "" would let LightRAG record the document as processed with
+        # an empty graph and never retry it; raising marks it FAILED instead.
+        raise RuntimeError("No LLM configured for LightRAG")
 
     messages: list[dict] = []
     if system_prompt:
@@ -111,7 +204,34 @@ async def _llm_model_func(
     # completion() is synchronous (litellm.completion under the hood) — push it
     # to a worker thread so it doesn't block the event loop during ainsert/aquery.
     result = await asyncio.to_thread(completion_fn, messages, **call_kwargs)
+    # A failed call returns "[ERROR] ..." as content; handing that to LightRAG
+    # would get it parsed as extraction output and cached in llm_response_cache.
+    from src.llm_providers import is_llm_error_response, llm_error_message
+
+    if is_llm_error_response(result, treat_empty_as_error=False):
+        raise RuntimeError(llm_error_message(result))
     return result.get("content", "") if isinstance(result, dict) else str(result)
+
+
+async def _doc_reached_processed(content: str) -> bool:
+    """False only when LightRAG recorded this document in a non-processed state.
+
+    ``ainsert`` does not raise when extraction fails; the failure is only in
+    ``doc_status``.  If the status cannot be looked up we do not guess.
+    """
+    try:
+        from lightrag.utils import compute_mdhash_id, sanitize_text_for_encoding
+
+        doc_key = compute_mdhash_id(sanitize_text_for_encoding(content), prefix="doc-")
+        record = await _instance.doc_status.get_by_id(doc_key)
+    except Exception as exc:
+        logger.debug("LightRAG doc status lookup unavailable: %s", exc)
+        return True
+    if not isinstance(record, dict):
+        return True
+    status = record.get("status")
+    status = getattr(status, "value", status)
+    return status == "processed"
 
 
 def _resolve_max_tokens(kwargs: dict) -> int:
@@ -235,23 +355,59 @@ async def initialize_lightrag() -> bool:
         return False
 
 
-async def insert_document(doc_id: str, content: str) -> bool:
+async def insert_document(doc_id: str, content: str, *, llm_manager: Any = None) -> bool:
+    """Insert ``content`` into the knowledge graph.
+
+    ``llm_manager``: the uploading session's manager (carries that user's API
+    key) used for entity extraction; default: ``llm_manager_scope`` of the
+    caller, else the server's default key.
+    """
+    global _bound_completion_fn
     if not _initialized and not await initialize_lightrag():
         return False
+    completion_fn = _caller_completion_fn(llm_manager)
     try:
-        await _instance.ainsert(content)
+        # LightRAG's extraction workers read the module-level binding, so
+        # inserts run one at a time with their own caller's function bound.
+        async with _insert_lock():
+            previous = _bound_completion_fn
+            _bound_completion_fn = completion_fn
+            try:
+                await _instance.ainsert(content)
+            finally:
+                _bound_completion_fn = previous
+        if not await _doc_reached_processed(content):
+            logger.error("LightRAG insert did not reach 'processed' (doc_id=%s)", doc_id)
+            return False
         return True
     except Exception as exc:
         logger.error("LightRAG insert failed (doc_id=%s): %s", doc_id, exc)
         return False
 
 
-async def query_knowledge(question: str, mode: str = "hybrid") -> str:
+async def query_knowledge(
+    question: str, mode: str = "hybrid", *, llm_manager: Any = None
+) -> str:
+    """Query the knowledge graph with the caller's LLM (see ``insert_document``)."""
     if not _initialized and not await initialize_lightrag():
         return ""
     try:
-        param = QueryParam(mode=mode) if QueryParam is not None else None
-        return await _instance.aquery(question, param=param) or ""
+        param = None
+        if QueryParam is not None:
+            completion_fn = _caller_completion_fn(llm_manager)
+            # Per-query model function: never the function an insert running
+            # concurrently has bound for another user.
+            model_func = (
+                functools.partial(_llm_model_func, _qms_completion_fn=completion_fn)
+                if completion_fn is not None
+                else _default_llm_model_func
+            )
+            param = QueryParam(mode=mode, model_func=model_func)
+        answer = await _instance.aquery(question, param=param) or ""
+        if isinstance(answer, str) and answer.lstrip().startswith("[ERROR]"):
+            logger.error("LightRAG query returned an error reply: %s", answer[:200])
+            return ""
+        return answer
     except Exception as exc:
         logger.error("LightRAG query failed: %s", exc)
         return ""
